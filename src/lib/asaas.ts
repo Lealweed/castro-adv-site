@@ -1,4 +1,4 @@
-import { apiFetch } from '@/lib/apiClient';
+import { requireSupabase } from '@/lib/supabaseDb';
 
 export type AsaasStatus = {
   configured: boolean;
@@ -66,50 +66,6 @@ export type AsaasHistory = {
   }>;
 };
 
-export async function getAsaasStatus(): Promise<AsaasStatus> {
-  const res = await apiFetch('/asaas/status');
-  if (!res.ok) {
-    const err = await res.json().catch(() => null);
-    throw new Error(err?.message || 'Não foi possível verificar o status do Asaas no servidor.');
-  }
-  return (await res.json()) as AsaasStatus;
-}
-
-export async function saveAsaasConfig(
-  apiKey: string,
-  environment: 'production' | 'sandbox' = 'production',
-): Promise<AsaasStatus> {
-  const res = await apiFetch('/asaas/config', {
-    method: 'POST',
-    body: JSON.stringify({ apiKey, environment }),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => null);
-    throw new Error(err?.message || 'Falha ao salvar a chave do Asaas no servidor.');
-  }
-  return (await res.json()) as AsaasStatus;
-}
-
-export async function syncAsaasToCrm(): Promise<AsaasSyncResult> {
-  const res = await apiFetch('/asaas/sync', { method: 'POST' });
-  if (!res.ok) {
-    const err = await res.json().catch(() => null);
-    throw new Error(
-      err?.message || 'Falha ao sincronizar dados com o Asaas. Verifique se ASAAS_API_KEY está configurada no .env do backend.',
-    );
-  }
-  return (await res.json()) as AsaasSyncResult;
-}
-
-export async function getAsaasHistory(): Promise<AsaasHistory> {
-  const res = await apiFetch('/asaas/history');
-  if (!res.ok) {
-    const err = await res.json().catch(() => null);
-    throw new Error(err?.message || 'Falha ao carregar o histórico financeiro do Asaas.');
-  }
-  return (await res.json()) as AsaasHistory;
-}
-
 export type CreateAsaasChargePayload = {
   clientId?: string | null;
   customerName?: string;
@@ -137,16 +93,91 @@ export type CreatedAsaasCharge = {
   notesTag: string;
 };
 
-export async function createAsaasCharge(payload: CreateAsaasChargePayload): Promise<CreatedAsaasCharge> {
-  const res = await apiFetch('/asaas/charges', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => null);
-    throw new Error(err?.message || 'Falha ao emitir cobrança no Asaas.');
+async function callAsaasApi<T>(action: string, init: RequestInit = {}, fallbackError?: string): Promise<T> {
+  const sb = requireSupabase();
+  const { data } = await sb.auth.getSession();
+  const token = data.session?.access_token;
+  if (!token) {
+    throw new Error('Sessão expirada. Faça login novamente no sistema.');
   }
-  return (await res.json()) as CreatedAsaasCharge;
+
+  const res = await fetch(`/api/asaas?action=${encodeURIComponent(action)}`, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+      ...(init.headers || {}),
+    },
+  });
+
+  const text = await res.text().catch(() => '');
+  let parsed: any = null;
+  try {
+    parsed = text ? JSON.parse(text) : null;
+  } catch {
+    parsed = null;
+  }
+
+  if (!parsed) {
+    throw new Error(
+      'Endpoint /api/asaas indisponível neste ambiente. Utilize o painel publicado na Vercel ou rode com vercel dev.',
+    );
+  }
+
+  if (!res.ok) {
+    throw new Error(parsed?.message || parsed?.error || fallbackError || 'Falha ao comunicar com a API do Asaas.');
+  }
+
+  return parsed as T;
+}
+
+export async function getAsaasStatus(): Promise<AsaasStatus> {
+  return callAsaasApi<AsaasStatus>(
+    'status',
+    { method: 'GET' },
+    'Não foi possível verificar o status do Asaas no servidor.',
+  );
+}
+
+export async function saveAsaasConfig(
+  apiKey: string,
+  environment: 'production' | 'sandbox' = 'production',
+): Promise<AsaasStatus> {
+  return callAsaasApi<AsaasStatus>(
+    'config',
+    {
+      method: 'POST',
+      body: JSON.stringify({ apiKey, environment }),
+    },
+    'Falha ao salvar a chave do Asaas no servidor.',
+  );
+}
+
+export async function syncAsaasToCrm(): Promise<AsaasSyncResult> {
+  return callAsaasApi<AsaasSyncResult>(
+    'sync',
+    { method: 'POST' },
+    'Falha ao sincronizar dados com o Asaas. Verifique se a chave ASAAS_API_KEY está configurada.',
+  );
+}
+
+export async function getAsaasHistory(): Promise<AsaasHistory> {
+  return callAsaasApi<AsaasHistory>(
+    'history',
+    { method: 'GET' },
+    'Falha ao carregar o histórico financeiro do Asaas.',
+  );
+}
+
+export async function createAsaasCharge(payload: CreateAsaasChargePayload): Promise<CreatedAsaasCharge> {
+  return callAsaasApi<CreatedAsaasCharge>(
+    'charges',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    'Falha ao emitir cobrança no Asaas.',
+  );
 }
 
 export function extractAsaasInfo(notes: string | null | undefined): {

@@ -138,7 +138,7 @@ export function IntegrationsPage() {
                   </span>
                 ) : (
                   <span className="badge border-amber-400/30 bg-amber-400/10 text-amber-300">
-                    Aguardando ASAAS_API_KEY no .env
+                    Aguardando chave Asaas
                   </span>
                 )}
               </div>
@@ -176,11 +176,11 @@ export function IntegrationsPage() {
                     className="flex items-center gap-1.5 rounded-lg bg-amber-400/20 border border-amber-400/40 px-3 py-2 text-xs font-semibold text-amber-200 hover:bg-amber-400/30 disabled:opacity-40"
                   >
                     <Save className="h-3.5 w-3.5" />
-                    <span>{savingAsaasKey ? 'Salvando…' : 'Salvar no .env'}</span>
+                    <span>{savingAsaasKey ? 'Salvando…' : 'Salvar chave'}</span>
                   </button>
                 </div>
                 <p className="text-[10px] text-neutral-400">
-                  A chave é gravada de forma segura diretamente no arquivo <code className="font-mono text-amber-200/80">.env</code> do servidor backend e mascarada após salvar.
+                  A chave é armazenada de forma segura no servidor (Supabase/Vercel) e mascarada após salvar.
                 </p>
               </form>
 
@@ -192,7 +192,7 @@ export function IntegrationsPage() {
                   </div>
                   {asaasStatus.maskedKey ? (
                     <div className="flex items-center justify-between">
-                      <span className="text-neutral-400">Chave carregada (.env):</span>
+                      <span className="text-neutral-400">Chave ativa:</span>
                       <span className="font-mono text-amber-200">{asaasStatus.maskedKey}</span>
                     </div>
                   ) : null}
@@ -206,7 +206,7 @@ export function IntegrationsPage() {
                   ) : null}
                   <div className="flex items-center justify-between pt-1 border-t border-white/5">
                     <span className="text-neutral-400">Webhook de baixa automática:</span>
-                    <code className="font-mono text-[10px] text-sky-300 select-all">{`${env.apiBaseUrl}/asaas/webhook`}</code>
+                    <code className="font-mono text-[10px] text-sky-300 select-all">{`${typeof window !== 'undefined' ? window.location.origin : 'https://www.castrodeoliveiraadv.org'}/api/asaas?action=webhook`}</code>
                   </div>
                 </div>
               ) : null}
