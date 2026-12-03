@@ -68,6 +68,7 @@ export type AsaasHistory = {
 
 export type CreateAsaasChargePayload = {
   clientId?: string | null;
+  caseId?: string | null;
   customerName?: string;
   customerCpfCnpj?: string;
   customerEmail?: string | null;

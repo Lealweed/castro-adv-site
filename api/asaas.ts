@@ -808,13 +808,22 @@ async function ensureAsaasCustomer(
 
   if (input.clientId && asaasCustomerId) {
     const tag = `[asaas_customer_id:${asaasCustomerId}]`;
-    const cRes = await supabaseRest<Array<{ notes?: string | null }>>(
+    const cRes = await supabaseRest<Array<{ notes?: string | null; cpf?: string | null; cnpj?: string | null }>>(
       supabaseUrl,
       serviceKey,
-      `clients?select=notes&id=eq.${encodeURIComponent(input.clientId)}&limit=1`,
+      `clients?select=notes,cpf,cnpj&id=eq.${encodeURIComponent(input.clientId)}&limit=1`,
     );
-    const curNotes = String(Array.isArray(cRes.data) ? cRes.data[0]?.notes || '' : '');
+    const existingClient = Array.isArray(cRes.data) ? cRes.data[0] : undefined;
+    const curNotes = String(existingClient?.notes || '');
+    const patchBody: Record<string, unknown> = {};
     if (!curNotes.includes(tag)) {
+      patchBody.notes = [curNotes, tag].filter(Boolean).join('\n');
+    }
+    if (!existingClient?.cpf && !existingClient?.cnpj) {
+      if (cpfCnpj.length === 11) patchBody.cpf = cpfCnpj;
+      else if (cpfCnpj.length === 14) patchBody.cnpj = cpfCnpj;
+    }
+    if (Object.keys(patchBody).length > 0) {
       await supabaseRest(
         supabaseUrl,
         serviceKey,
@@ -822,7 +831,7 @@ async function ensureAsaasCustomer(
         {
           method: 'PATCH',
           headers: { Prefer: 'return=minimal' },
-          body: JSON.stringify({ notes: [curNotes, tag].filter(Boolean).join('\n') }),
+          body: JSON.stringify(patchBody),
         },
       );
     }
@@ -1278,7 +1287,7 @@ export default async function handler(req: ApiReq, res: ApiRes) {
         res.status(405).json({ message: 'Use POST para emitir cobrança.' });
         return;
       }
-      const auth = await requireOfficeMember(req, supabaseUrl, serviceKey, ['admin', 'finance', 'member']);
+      const auth = await requireOfficeMember(req, supabaseUrl, serviceKey, ['admin', 'finance', 'member', 'staff']);
       if (!auth.ok) {
         res.status(auth.status).json({ message: auth.error });
         return;
@@ -1292,6 +1301,7 @@ export default async function handler(req: ApiReq, res: ApiRes) {
       const description = typeof body.description === 'string' ? body.description.trim() : '';
       const amountCents = Number(body.amountCents || 0);
       const dueDate = typeof body.dueDate === 'string' ? body.dueDate.trim() : '';
+      const caseId = typeof body.caseId === 'string' && body.caseId.trim() ? body.caseId.trim() : null;
       const billingTypeRaw = String(body.billingType || 'UNDEFINED').toUpperCase() as BillingType;
       const billingType: BillingType = ['PIX', 'BOLETO', 'CREDIT_CARD', 'UNDEFINED'].includes(billingTypeRaw)
         ? billingTypeRaw
@@ -1327,7 +1337,7 @@ export default async function handler(req: ApiReq, res: ApiRes) {
           value: valueBRL,
           dueDate,
           description,
-          externalReference: typeof body.clientId === 'string' ? body.clientId : undefined,
+          externalReference: caseId || (typeof body.clientId === 'string' ? body.clientId : undefined),
         }),
       });
 

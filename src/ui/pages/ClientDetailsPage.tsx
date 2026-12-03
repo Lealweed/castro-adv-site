@@ -4,7 +4,6 @@ import {
   ArrowLeft,
   CalendarPlus,
   DollarSign,
-  ExternalLink,
   FileDown,
   FileText,
   Megaphone,
@@ -15,6 +14,7 @@ import {
 } from 'lucide-react';
 
 import { Card } from '@/ui/widgets/Card';
+import { CaseFeesSection } from '@/ui/widgets/CaseFeesSection';
 import { PageHeader } from '@/ui/widgets/PageHeader';
 import { DocumentsSection } from '@/ui/widgets/DocumentsSection';
 import { ClientLinksSection } from '@/ui/widgets/ClientLinksSection';
@@ -23,9 +23,6 @@ import { getAuthedUser, requireSupabase } from '@/lib/supabaseDb';
 import { hashPortalPin } from '@/lib/crypto';
 import { generateClientDossier } from '@/lib/pdfGenerator';
 import { generateProcuracaoDocx, buildProcuracaoData } from '@/lib/docGenerator';
-import { createAsaasCharge, extractAsaasInfo } from '@/lib/asaas';
-
-import { brlToCents, centsToBRL, loadClientTransactions, type FinanceTx } from '@/lib/finance';
 
 function extractSourceFromNotes(notes: string | null) {
   if (!notes) return null;
@@ -86,6 +83,7 @@ type ClientRow = {
   user_id: string | null;
   created_at: string;
   cpf: string | null;
+  cnpj?: string | null;
   rg: string | null;
   profession: string | null;
   civil_status: string | null;
@@ -119,11 +117,10 @@ export function ClientDetailsPage() {
   const { clientId } = useParams();
   const [row, setRow] = useState<ClientRow | null>(null);
   const [cases, setCases] = useState<CaseLite[]>([]);
-  const [clientTransactions, setClientTransactions] = useState<FinanceTx[]>([]);
   const [createdByLabel, setCreatedByLabel] = useState<string>('—');
   const [loading, setLoading] = useState(true);
-  const [txLoading, setTxLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [openFeesSignal, setOpenFeesSignal] = useState(0);
 
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -154,14 +151,24 @@ export function ClientDetailsPage() {
     const m = notes.match(/Nacionalidade:\s*([^\n]+)/i);
     return m?.[1]?.trim() || '';
   }
-  const [feesModalOpen, setFeesModalOpen] = useState(false);
-  const [feesSaving, setFeesSaving] = useState(false);
-  const [feeDescription, setFeeDescription] = useState('');
-  const [feeTotal, setFeeTotal] = useState('');
-  const [feeInstallments, setFeeInstallments] = useState(1);
-  const [feeFirstDueDate, setFeeFirstDueDate] = useState(() => new Date().toISOString().slice(0, 10));
-  const [feeEmitAsaas, setFeeEmitAsaas] = useState(true);
-  const [feeBillingType, setFeeBillingType] = useState<'UNDEFINED' | 'PIX' | 'BOLETO' | 'CREDIT_CARD'>('UNDEFINED');
+
+  async function reloadClientOnly() {
+    if (!clientId) return;
+    try {
+      const sb = requireSupabase();
+      const { data } = await sb
+        .from('clients')
+        .select('id,office_id,name,birth_date,phone,whatsapp,email,notes,user_id,created_at,cpf,cnpj,rg,profession,civil_status,address_street,address_number,address_complement,address_neighborhood,address_city,address_state,address_cep,portal_pin')
+        .eq('id', clientId)
+        .maybeSingle();
+      if (data) {
+        setRow(data as ClientRow);
+        setCpf((data as any).cpf || '');
+      }
+    } catch {
+      // ignore
+    }
+  }
 
   useEffect(() => {
     let alive = true;
@@ -169,7 +176,6 @@ export function ClientDetailsPage() {
     (async () => {
       try {
         setLoading(true);
-        setTxLoading(true);
         setPortalMessagesLoading(true);
         setError(null);
         if (!clientId) throw new Error('Cliente inválido.');
@@ -177,14 +183,13 @@ export function ClientDetailsPage() {
         const sb = requireSupabase();
         await getAuthedUser();
 
-        const [c1, c2, tx, messagesRes] = await Promise.all([
-          sb.from('clients').select('id,office_id,name,birth_date,phone,whatsapp,email,notes,user_id,created_at,cpf,rg,profession,civil_status,address_street,address_number,address_complement,address_neighborhood,address_city,address_state,address_cep,portal_pin').eq('id', clientId).maybeSingle(),
+        const [c1, c2, messagesRes] = await Promise.all([
+          sb.from('clients').select('id,office_id,name,birth_date,phone,whatsapp,email,notes,user_id,created_at,cpf,cnpj,rg,profession,civil_status,address_street,address_number,address_complement,address_neighborhood,address_city,address_state,address_cep,portal_pin').eq('id', clientId).maybeSingle(),
           sb
             .from('cases')
             .select('id,title,status,process_number,area,created_at')
             .eq('client_id', clientId)
             .order('created_at', { ascending: false }),
-          loadClientTransactions(clientId),
           sb
             .from('client_messages')
             .select('id,sender,content,created_at')
@@ -212,7 +217,6 @@ export function ClientDetailsPage() {
         setNationality(extractNationality(client?.notes || ''));
         setCases((c2.data || []) as CaseLite[]);
         setPortalPin(client?.portal_pin || '');
-        setClientTransactions(tx || []);
         setPortalMessages((messagesRes.data || []) as ClientMessageRow[]);
 
         if (client?.user_id) {
@@ -231,13 +235,11 @@ export function ClientDetailsPage() {
         }
 
         setLoading(false);
-        setTxLoading(false);
         setPortalMessagesLoading(false);
       } catch (err: unknown) {
         if (!alive) return;
         setError(getErrorMessage(err, 'Falha ao carregar.'));
         setLoading(false);
-        setTxLoading(false);
         setPortalMessagesLoading(false);
       }
     })();
@@ -324,33 +326,9 @@ export function ClientDetailsPage() {
     }
   }
 
-  function formatDueDate(value: string | null) {
-    if (!value) return '—';
-    return new Date(`${value}T00:00:00`).toLocaleDateString('pt-BR');
-  }
-
   function formatBirthDate(value: string | null) {
     if (!value) return '—';
     return new Date(`${value}T00:00:00`).toLocaleDateString('pt-BR');
-  }
-
-  function addMonths(dateIso: string, months: number) {
-    const dt = new Date(`${dateIso}T00:00:00`);
-    dt.setMonth(dt.getMonth() + months);
-    return dt.toISOString().slice(0, 10);
-  }
-
-  async function refreshClientTx() {
-    if (!clientId) return;
-    setTxLoading(true);
-    try {
-      const tx = await loadClientTransactions(clientId);
-      setClientTransactions(tx);
-    } catch (err: unknown) {
-      setError(getErrorMessage(err, 'Falha ao carregar honorários.'));
-    } finally {
-      setTxLoading(false);
-    }
   }
 
   async function refreshPortalMessages() {
@@ -413,102 +391,6 @@ export function ClientDetailsPage() {
       setError(getErrorMessage(err, 'Falha ao enviar resposta no portal.'));
     } finally {
       setPortalReplySaving(false);
-    }
-  }
-
-  async function handleLaunchFees() {
-    if (!clientId) return;
-
-    const description = feeDescription.trim();
-    if (!description) {
-      setError('Informe a descrição dos honorários.');
-      return;
-    }
-
-    const totalCents = brlToCents(feeTotal);
-    if (totalCents === null || totalCents <= 0) {
-      setError('Informe um valor total válido. Ex.: 1500,00');
-      return;
-    }
-
-    if (!feeFirstDueDate) {
-      setError('Informe a data da primeira parcela.');
-      return;
-    }
-
-    if (feeInstallments < 1 || feeInstallments > 12) {
-      setError('Número de parcelas deve ser entre 1 e 12.');
-      return;
-    }
-
-    setFeesSaving(true);
-    setError(null);
-
-    try {
-      const sb = requireSupabase();
-      const user = await getAuthedUser();
-      const occurredOn = new Date().toISOString().slice(0, 10);
-      const baseAmount = Math.floor(totalCents / feeInstallments);
-      const remainder = totalCents - baseAmount * feeInstallments;
-
-      for (let idx = 0; idx < feeInstallments; idx += 1) {
-        const installmentCents = baseAmount + (idx < remainder ? 1 : 0);
-        const dueDate = addMonths(feeFirstDueDate, idx);
-        const installmentLabel = feeInstallments > 1 ? ` (${idx + 1}/${feeInstallments})` : '';
-        const fullDesc = `${description}${installmentLabel}`;
-
-        let txNotes = 'Honorários lançados na ficha do cliente.';
-        let txMethod: string | null = null;
-
-        if (feeEmitAsaas) {
-          const asaasCharge = await createAsaasCharge({
-            clientId,
-            customerName: row?.name,
-            customerCpfCnpj: row?.cpf || undefined,
-            customerEmail: row?.email,
-            customerPhone: row?.whatsapp || row?.phone,
-            description: fullDesc,
-            amountCents: installmentCents,
-            dueDate,
-            billingType: feeBillingType,
-          });
-          txNotes = asaasCharge.notesTag;
-          txMethod =
-            feeBillingType === 'PIX'
-              ? 'pix'
-              : feeBillingType === 'BOLETO'
-                ? 'boleto'
-                : feeBillingType === 'CREDIT_CARD'
-                  ? 'card'
-                  : 'asaas';
-        }
-
-        const { error: insertErr } = await sb.from('finance_transactions').insert({
-          user_id: user.id,
-          type: 'income',
-          status: 'planned',
-          occurred_on: occurredOn,
-          due_date: dueDate,
-          description: fullDesc,
-          amount_cents: installmentCents,
-          payment_method: txMethod,
-          notes: txNotes,
-          client_id: clientId,
-        });
-
-        if (insertErr) throw new Error(insertErr.message);
-      }
-
-      await refreshClientTx();
-      setFeesModalOpen(false);
-      setFeeDescription('');
-      setFeeTotal('');
-      setFeeInstallments(1);
-      setFeeFirstDueDate(new Date().toISOString().slice(0, 10));
-    } catch (err: unknown) {
-      setError(getErrorMessage(err, 'Falha ao lançar honorários.'));
-    } finally {
-      setFeesSaving(false);
     }
   }
 
@@ -766,7 +648,7 @@ export function ClientDetailsPage() {
                 <CalendarPlus className="h-4 w-4" />
                 Agendar Reunião
               </Link>
-              <button onClick={() => setFeesModalOpen(true)} className="inline-flex items-center gap-2 rounded-lg border border-emerald-400/30 bg-emerald-400/10 px-3 py-2 text-sm font-semibold text-emerald-100 transition hover:bg-emerald-400/20">
+              <button onClick={() => setOpenFeesSignal((n) => n + 1)} className="inline-flex items-center gap-2 rounded-lg border border-emerald-400/30 bg-emerald-400/10 px-3 py-2 text-sm font-semibold text-emerald-100 transition hover:bg-emerald-400/20">
                 <DollarSign className="h-4 w-4" />
                 Adicionar Cobrança
               </button>
@@ -924,178 +806,15 @@ export function ClientDetailsPage() {
 
       {clientId ? <TimelineSection clientId={clientId} /> : null}
 
-      <Card>
-        <div className="flex items-center justify-between gap-3">
-          <div>
-            <div className="text-sm font-semibold text-white">Honorários e Parcelas</div>
-            <div className="text-xs text-white/60">Lançamentos financeiros vinculados ao cliente</div>
-          </div>
-          <button
-            onClick={() => {
-              setFeesModalOpen(true);
-              setError(null);
-            }}
-            className="btn-primary !rounded-lg !px-3 !py-1.5 !text-xs"
-          >
-            Lançar Honorários
-          </button>
-        </div>
-
-        <div className="mt-4 space-y-2">
-          {txLoading ? <div className="text-sm text-white/60">Carregando honorários...</div> : null}
-          {!txLoading && clientTransactions.length === 0 ? <div className="text-sm text-white/60">Nenhum lançamento financeiro para este cliente.</div> : null}
-          {!txLoading && clientTransactions.map((tx) => {
-            const paid = tx.status === 'paid';
-            const asaas = extractAsaasInfo(tx.notes);
-            return (
-              <div key={tx.id} className="rounded-xl border border-white/10 bg-white/5 p-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <div className="text-xs font-semibold text-white flex items-center gap-1.5">
-                      <span>{tx.description || 'Honorários'}</span>
-                      {asaas.isAsaas ? (
-                        <span className="badge border-sky-400/30 bg-sky-400/10 text-sky-200 text-[10px]">
-                          Asaas
-                        </span>
-                      ) : null}
-                    </div>
-                    <div className="text-xs text-white/50 mt-0.5">Vencimento: {formatDueDate(tx.due_date)}</div>
-                  </div>
-                  <div className="flex items-center gap-4">
-                    {asaas.invoiceUrl ? (
-                      <a
-                        href={asaas.invoiceUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1 rounded-lg border border-amber-400/30 bg-amber-400/10 px-2.5 py-1 text-xs font-semibold text-amber-300 hover:bg-amber-400/20"
-                      >
-                        Fatura / PIX / Boleto <ExternalLink className="h-3 w-3" />
-                      </a>
-                    ) : null}
-                    <div>
-                      <div className="text-xs text-white/50">Valor</div>
-                      <div className="text-sm font-semibold text-white">{centsToBRL(tx.amount_cents)}</div>
-                    </div>
-                    <div>
-                      <div className="text-xs text-white/50">Status</div>
-                      <span className={`inline-flex rounded-full px-2 py-0.5 text-xs font-medium ${paid ? 'bg-green-500/20 text-green-200' : 'bg-amber-500/20 text-amber-200'}`}>
-                        {paid ? 'Pago' : 'Pendente'}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </Card>
-
-      {feesModalOpen ? (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-          <div className="w-full max-w-lg rounded-2xl border border-white/10 bg-slate-900 p-5">
-            <div className="mb-4 flex items-center justify-between">
-              <h2 className="text-base font-semibold text-white">Lançar Honorários</h2>
-              <button
-                onClick={() => !feesSaving && setFeesModalOpen(false)}
-                className="rounded-md px-2 py-1 text-sm text-white/70 hover:bg-white/10"
-              >
-                Fechar
-              </button>
-            </div>
-
-            <div className="grid gap-3">
-              <label className="text-sm text-white/80">
-                Descrição
-                <input
-                  className="input"
-                  value={feeDescription}
-                  onChange={(e) => setFeeDescription(e.target.value)}
-                  placeholder="Ex.: Honorários iniciais do atendimento"
-                />
-              </label>
-
-              <label className="text-sm text-white/80">
-                Valor Total
-                <input
-                  className="input"
-                  value={feeTotal}
-                  onChange={(e) => setFeeTotal(e.target.value)}
-                  placeholder="Ex.: 1500,00"
-                />
-              </label>
-
-              <label className="text-sm text-white/80">
-                Número de Parcelas
-                <select
-                  className="input"
-                  value={feeInstallments}
-                  onChange={(e) => setFeeInstallments(Number(e.target.value))}
-                >
-                  {Array.from({ length: 12 }, (_, i) => i + 1).map((n) => (
-                    <option key={n} value={n}>
-                      {n}x
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="text-sm text-white/80">
-                Data da Primeira Parcela
-                <input
-                  type="date"
-                  className="input"
-                  value={feeFirstDueDate}
-                  onChange={(e) => setFeeFirstDueDate(e.target.value)}
-                />
-              </label>
-
-              <div className="mt-1 rounded-xl border border-amber-400/20 bg-amber-400/5 p-3 space-y-2.5">
-                <label className="flex items-center gap-2 text-xs font-semibold text-amber-200 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={feeEmitAsaas}
-                    onChange={(e) => setFeeEmitAsaas(e.target.checked)}
-                    className="h-4 w-4 rounded border-white/20 bg-slate-950 text-amber-400"
-                  />
-                  <span>Emitir cobrança oficial no Asaas (Gerar link PIX / Boleto)</span>
-                </label>
-
-                {feeEmitAsaas ? (
-                  <label className="block text-xs text-white/70">
-                    Forma de Pagamento no Asaas
-                    <select
-                      className="input !mt-1 !py-1.5 !text-xs"
-                      value={feeBillingType}
-                      onChange={(e) => setFeeBillingType(e.target.value as any)}
-                    >
-                      <option value="UNDEFINED">PIX ou Boleto (Cliente escolhe na Fatura)</option>
-                      <option value="PIX">Somente PIX (QR Code imediato)</option>
-                      <option value="BOLETO">Somente Boleto Bancário</option>
-                      <option value="CREDIT_CARD">Cartão de Crédito</option>
-                    </select>
-                  </label>
-                ) : null}
-              </div>
-            </div>
-
-            <div className="mt-5 flex justify-end gap-2">
-              <button
-                onClick={() => setFeesModalOpen(false)}
-                disabled={feesSaving}
-                className="btn-ghost !px-3 !py-1.5 text-xs"
-              >
-                Cancelar
-              </button>
-              <button
-                onClick={() => void handleLaunchFees()}
-                disabled={feesSaving}
-                className="btn-primary !px-3 !py-1.5 text-xs"
-              >
-                {feesSaving ? 'Lançando...' : 'Salvar Parcelas'}
-              </button>
-            </div>
-          </div>
-        </div>
+      {!loading && row ? (
+        <CaseFeesSection
+          mode="client"
+          officeId={row.office_id}
+          client={row}
+          cases={cases}
+          openModalSignal={openFeesSignal}
+          onClientUpdated={() => void reloadClientOnly()}
+        />
       ) : null}
     </div>
   );

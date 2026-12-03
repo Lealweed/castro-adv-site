@@ -744,6 +744,16 @@ export function FinancePage() {
                       ) : null}
                     </div>
                     <div className="mt-1 text-xs text-white/60">
+                      {r.client_name ? (
+                        <span className="text-sky-200 font-medium">{r.client_name}</span>
+                      ) : null}
+                      {r.client_name && r.case_title ? ' · ' : ''}
+                      {r.case_title ? (
+                        <span className="text-indigo-200 font-medium">
+                          Caso: {r.case_title}
+                        </span>
+                      ) : null}
+                      {r.client_name || r.case_title ? ' · ' : ''}
                       Lançamento: {r.occurred_on}
                       {r.due_date ? ` · Venc.: ${r.due_date}` : ''} ·{' '}
                       {r.status === 'paid' ? 'Pago' : r.status === 'planned' ? 'Previsto' : r.status}

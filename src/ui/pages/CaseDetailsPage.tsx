@@ -1,8 +1,9 @@
-import { ArrowLeft, Plus, Scale } from 'lucide-react';
+import { ArrowLeft, DollarSign, Plus, Scale } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 
 import { Card } from '@/ui/widgets/Card';
+import { CaseFeesSection, type FeesClientLite } from '@/ui/widgets/CaseFeesSection';
 import { PageHeader } from '@/ui/widgets/PageHeader';
 import { DocumentsSection } from '@/ui/widgets/DocumentsSection';
 import { TimelineSection } from '@/ui/widgets/TimelineSection';
@@ -19,8 +20,8 @@ type CaseRow = {
   description: string | null;
   created_at: string;
   client_id: string | null;
-  client?: { id: string; name: string }[] | null;
-  case_clients?: { client: { id: string; name: string } }[] | null;
+  client?: FeesClientLite[] | null;
+  case_clients?: { client: FeesClientLite }[] | null;
 
   process_number: string | null;
 
@@ -75,6 +76,7 @@ export function CaseDetailsPage() {
   const [clients, setClients] = useState<{ id: string; name: string }[]>([]);
   const [selectedClientId, setSelectedClientId] = useState('');
   const [linkingSaving, setLinkingSaving] = useState(false);
+  const [openFeesSignal, setOpenFeesSignal] = useState(0);
 
   async function loadClients() {
     try {
@@ -121,7 +123,7 @@ export function CaseDetailsPage() {
       const { data, error: qErr } = await sb
         .from('cases')
         .select(
-          'id,office_id,title,status,description,created_at,client_id, client:clients!cases_client_id_fkey(id,name), process_number, area,court,district,counterparty_name,counterparty_doc,counterparty_whatsapp,claim_value,distributed_at,responsible_user_id, datajud_last_movement_text, datajud_last_movement_at, datajud_last_checked_at',
+          'id,office_id,title,status,description,created_at,client_id, client:clients!cases_client_id_fkey(id,name,cpf,cnpj,email,whatsapp,phone), process_number, area,court,district,counterparty_name,counterparty_doc,counterparty_whatsapp,claim_value,distributed_at,responsible_user_id, datajud_last_movement_text, datajud_last_movement_at, datajud_last_checked_at',
         )
         .eq('id', caseId)
         .maybeSingle();
@@ -132,7 +134,7 @@ export function CaseDetailsPage() {
       // Fetch additional linked clients separately to avoid FK ambiguity
       const { data: caseClientsData } = await sb
         .from('case_clients')
-        .select('client_id, client:clients(id,name)')
+        .select('client_id, client:clients(id,name,cpf,cnpj,email,whatsapp,phone)')
         .eq('case_id', caseId);
 
       // Merge case_clients into the row object
@@ -254,6 +256,9 @@ export function CaseDetailsPage() {
     }
   }
 
+  const primaryClient: FeesClientLite | null =
+    row?.client?.[0] || row?.case_clients?.[0]?.client || null;
+
   return (
     <div className="space-y-6">
       <PageHeader
@@ -263,6 +268,14 @@ export function CaseDetailsPage() {
         subtitle="Andamento processual, documentos, checklist e linha do tempo."
         actions={
           <>
+            <button
+              type="button"
+              onClick={() => setOpenFeesSignal((n) => n + 1)}
+              className="btn-ghost"
+            >
+              <DollarSign className="h-4 w-4 text-emerald-400" strokeWidth={1.75} />
+              Honorários / Asaas
+            </button>
             <Link to={`/app/tarefas/kanban?new=1&caseId=${caseId || ''}`} className="btn-primary">
               <Plus className="h-4 w-4" strokeWidth={2} />
               Nova Tarefa
@@ -449,6 +462,18 @@ export function CaseDetailsPage() {
           </div>
         ) : null}
       </Card>
+
+      {!loading && row ? (
+        <CaseFeesSection
+          mode="case"
+          officeId={row.office_id}
+          caseId={row.id}
+          caseTitle={title || row.title}
+          client={primaryClient}
+          openModalSignal={openFeesSignal}
+          onClientUpdated={() => void load()}
+        />
+      ) : null}
 
       <Card>
         <div className="flex flex-wrap items-end justify-between gap-3">
