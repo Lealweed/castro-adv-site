@@ -181,6 +181,54 @@ export async function createAsaasCharge(payload: CreateAsaasChargePayload): Prom
   );
 }
 
+export async function updateAsaasCharge(payload: {
+  txId: string;
+  asaasPaymentId?: string | null;
+  dueDate: string;
+  amountCents: number;
+  description?: string;
+}): Promise<{ ok: boolean; txId: string; dueDate: string; amountCents: number; asaasUpdated: boolean }> {
+  return callAsaasApi(
+    'update_charge',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    'Falha ao atualizar parcela no Asaas.',
+  );
+}
+
+export async function cancelAsaasCharge(payload: {
+  txId: string;
+  asaasPaymentId?: string | null;
+}): Promise<{ ok: boolean; txId: string; asaasCancelled: boolean }> {
+  return callAsaasApi(
+    'cancel_charge',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    'Falha ao cancelar cobrança no Asaas.',
+  );
+}
+
+export async function markAsaasChargePaid(payload: {
+  txId: string;
+  asaasPaymentId?: string | null;
+  paymentDate?: string;
+  amountCents?: number;
+  notifyCustomer?: boolean;
+}): Promise<{ ok: boolean; txId: string; asaasNotified: boolean; asaasWarning?: string | null }> {
+  return callAsaasApi(
+    'mark_paid',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    'Falha ao registrar baixa da parcela.',
+  );
+}
+
 export function extractAsaasInfo(notes: string | null | undefined): {
   isAsaas: boolean;
   asaasId: string | null;

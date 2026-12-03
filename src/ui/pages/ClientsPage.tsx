@@ -76,11 +76,33 @@ export function ClientsPage() {
   const [saving, setSaving] = useState(false);
 
   const [q, setQ] = useState('');
+  const [dataFilter, setDataFilter] = useState<'all' | 'incomplete' | 'missing_doc' | 'missing_phone'>('all');
   const [page, setPage] = useState(1);
   const itemsPerPage = 25;
 
+  const filterCounts = useMemo(() => {
+    let missingDoc = 0;
+    let missingPhone = 0;
+    let incomplete = 0;
+    for (const c of rows) {
+      const noDoc = !c.cpf && !c.cnpj;
+      const noPhone = !c.whatsapp && !c.phone;
+      if (noDoc) missingDoc += 1;
+      if (noPhone) missingPhone += 1;
+      if (noDoc || noPhone) incomplete += 1;
+    }
+    return { missingDoc, missingPhone, incomplete };
+  }, [rows]);
+
   const filtered = useMemo(() => {
     let out = rows;
+    if (dataFilter === 'incomplete') {
+      out = out.filter((c) => (!c.cpf && !c.cnpj) || (!c.whatsapp && !c.phone));
+    } else if (dataFilter === 'missing_doc') {
+      out = out.filter((c) => !c.cpf && !c.cnpj);
+    } else if (dataFilter === 'missing_phone') {
+      out = out.filter((c) => !c.whatsapp && !c.phone);
+    }
     if (q.trim()) {
       const needle = q.trim().toLowerCase();
       out = out.filter(c => 
@@ -91,7 +113,7 @@ export function ClientsPage() {
       );
     }
     return out;
-  }, [rows, q]);
+  }, [rows, q, dataFilter]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / itemsPerPage));
 
@@ -102,7 +124,7 @@ export function ClientsPage() {
 
   useEffect(() => {
     setPage(1);
-  }, [q]);
+  }, [q, dataFilter]);
 
   async function load() {
     setLoading(true);
@@ -577,7 +599,7 @@ export function ClientsPage() {
       ) : null}
 
       <Card>
-        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
           <div className="relative w-full sm:w-80">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-white/40" strokeWidth={1.75} />
             <input
@@ -590,6 +612,30 @@ export function ClientsPage() {
           <div className="font-mono text-xs text-white/50 tabular-nums">
             {filtered.length} cliente{filtered.length !== 1 ? 's' : ''} encontrado{filtered.length !== 1 ? 's' : ''}
           </div>
+        </div>
+
+        <div className="mb-4 flex flex-wrap gap-2">
+          {(
+            [
+              { id: 'all', label: `Todos (${rows.length})` },
+              { id: 'incomplete', label: `Cadastro incompleto (${filterCounts.incomplete})` },
+              { id: 'missing_doc', label: `Sem CPF/CNPJ (${filterCounts.missingDoc})` },
+              { id: 'missing_phone', label: `Sem WhatsApp/Fone (${filterCounts.missingPhone})` },
+            ] as const
+          ).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setDataFilter(tab.id)}
+              className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                dataFilter === tab.id
+                  ? 'border-sky-400/50 bg-sky-400/15 text-sky-200'
+                  : 'border-white/10 bg-white/5 text-white/65 hover:bg-white/10 hover:text-white'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
         </div>
 
         {loading ? <div className="text-sm text-white/70">Carregando…</div> : null}
@@ -613,7 +659,19 @@ export function ClientsPage() {
                         <div className="flex items-center gap-3">
                           <ClientAvatar name={c.name} avatarPath={c.avatar_path} size={36} />
                           <div>
-                            <div>{c.name}</div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span>{c.name}</span>
+                              {!c.cpf && !c.cnpj ? (
+                                <span className="rounded-full border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10px] font-medium text-amber-200">
+                                  Sem CPF/CNPJ
+                                </span>
+                              ) : null}
+                              {!c.whatsapp && !c.phone ? (
+                                <span className="rounded-full border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10px] font-medium text-amber-200">
+                                  Sem WhatsApp
+                                </span>
+                              ) : null}
+                            </div>
                             <div className="text-xs text-white/50">{docLabel(c)}</div>
                           </div>
                         </div>

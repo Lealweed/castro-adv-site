@@ -154,6 +154,49 @@ function onlyDigits(value: string | null | undefined): string {
   return String(value).replace(/\D/g, '');
 }
 
+function extractAsaasIdFromNotes(notes: string | null | undefined): string | null {
+  if (!notes) return null;
+  const match = String(notes).match(/\[asaas_id:([^\]]+)\]/i);
+  return match?.[1]?.trim() || null;
+}
+
+function replaceOrAppendAsaasStatus(notes: string | null | undefined, nextStatus: string): string {
+  const base = String(notes || '').trim();
+  const statusTag = `[asaas_status:${nextStatus}]`;
+  if (!base) return statusTag;
+  if (/\[asaas_status:[^\]]+\]/i.test(base)) {
+    return base.replace(/\[asaas_status:[^\]]+\]/i, statusTag);
+  }
+  return `${base} | ${statusTag}`;
+}
+
+interface OfficeTxRecord {
+  id: string;
+  office_id?: string | null;
+  amount_cents?: number | null;
+  due_date?: string | null;
+  status?: string | null;
+  description?: string | null;
+  notes?: string | null;
+}
+
+async function loadOfficeTransaction(
+  supabaseUrl: string,
+  serviceKey: string,
+  txId: string,
+  officeId: string,
+): Promise<OfficeTxRecord | null> {
+  const r = await supabaseRest<OfficeTxRecord[]>(
+    supabaseUrl,
+    serviceKey,
+    `finance_transactions?select=id,office_id,amount_cents,due_date,status,description,notes&id=eq.${encodeURIComponent(txId)}&limit=1`,
+  );
+  const tx = Array.isArray(r.data) ? r.data[0] || null : null;
+  if (!tx) return null;
+  if (tx.office_id && tx.office_id !== officeId) return null;
+  return tx;
+}
+
 function mapAsaasStatus(asaasStatus: string | undefined): 'planned' | 'paid' | 'cancelled' {
   const s = String(asaasStatus || '').toUpperCase();
   if (s === 'RECEIVED' || s === 'CONFIRMED' || s === 'RECEIVED_IN_CASH') {
@@ -1382,6 +1425,273 @@ export default async function handler(req: ApiReq, res: ApiRes) {
         pixCopiaECola,
         pixEncodedImage,
         notesTag: noteParts.join(' | '),
+      });
+      return;
+    }
+
+    if (action === 'update_charge') {
+      if (req.method !== 'POST') {
+        res.status(405).json({ message: 'Use POST para atualizar parcela.' });
+        return;
+      }
+      const auth = await requireOfficeMember(req, supabaseUrl, serviceKey, ['admin', 'finance', 'member', 'staff']);
+      if (!auth.ok) {
+        res.status(auth.status).json({ message: auth.error });
+        return;
+      }
+
+      const txId = typeof body.txId === 'string' ? body.txId.trim() : '';
+      const dueDate = typeof body.dueDate === 'string' ? body.dueDate.trim() : '';
+      const amountCents = Number(body.amountCents || 0);
+      const description = typeof body.description === 'string' ? body.description.trim() : '';
+
+      if (!txId) {
+        res.status(400).json({ message: 'Identificador da parcela (txId) é obrigatório.' });
+        return;
+      }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) {
+        res.status(400).json({ message: 'Informe um vencimento válido (YYYY-MM-DD).' });
+        return;
+      }
+      if (!Number.isFinite(amountCents) || amountCents <= 0) {
+        res.status(400).json({ message: 'Informe um valor maior que zero.' });
+        return;
+      }
+
+      const tx = await loadOfficeTransaction(supabaseUrl, serviceKey, txId, auth.officeId);
+      if (!tx) {
+        res.status(404).json({ message: 'Parcela não encontrada para este escritório.' });
+        return;
+      }
+
+      const asaasId =
+        (typeof body.asaasPaymentId === 'string' && body.asaasPaymentId.trim()) ||
+        extractAsaasIdFromNotes(tx.notes);
+      const cfg = await resolveAsaasConfig(supabaseUrl, serviceKey, auth.officeId);
+
+      let asaasUpdated = false;
+      let nextNotes = tx.notes || null;
+
+      if (asaasId && cfg.apiKey) {
+        const valueBRL = Number((amountCents / 100).toFixed(2));
+        const putRes = await asaasFetch<AsaasPaymentPayload>(
+          cfg.apiUrl,
+          cfg.apiKey,
+          `/payments/${encodeURIComponent(asaasId)}`,
+          {
+            method: 'PUT',
+            body: JSON.stringify({
+              dueDate,
+              value: valueBRL,
+              ...(description ? { description } : {}),
+            }),
+          },
+        );
+        if (!putRes.ok) {
+          res.status(400).json({
+            message: extractErrorMessage(putRes.data, 'Falha ao atualizar cobrança no Asaas.'),
+          });
+          return;
+        }
+        asaasUpdated = true;
+        if (putRes.data) {
+          const updatedParts = [
+            `[asaas_id:${asaasId}]`,
+            `[asaas_status:${putRes.data.status || 'PENDING'}]`,
+            putRes.data.invoiceNumber ? `Nº Fatura: ${putRes.data.invoiceNumber}` : null,
+            putRes.data.invoiceUrl ? `Fatura: ${putRes.data.invoiceUrl}` : null,
+            putRes.data.bankSlipUrl ? `Boleto: ${putRes.data.bankSlipUrl}` : null,
+          ].filter(Boolean);
+          if (updatedParts.length >= 2) {
+            nextNotes = updatedParts.join(' | ');
+          }
+        }
+      }
+
+      const patchPayload: Record<string, unknown> = {
+        due_date: dueDate,
+        amount_cents: Math.round(amountCents),
+        notes: nextNotes,
+      };
+      if (description) patchPayload.description = description;
+
+      const patchRes = await supabaseRest(
+        supabaseUrl,
+        serviceKey,
+        `finance_transactions?id=eq.${encodeURIComponent(txId)}`,
+        {
+          method: 'PATCH',
+          headers: { Prefer: 'return=minimal' },
+          body: JSON.stringify(patchPayload),
+        },
+      );
+      if (!patchRes.ok) {
+        res.status(500).json({ message: 'Falha ao atualizar parcela no financeiro.' });
+        return;
+      }
+
+      res.status(200).json({
+        ok: true,
+        txId,
+        dueDate,
+        amountCents: Math.round(amountCents),
+        asaasUpdated,
+      });
+      return;
+    }
+
+    if (action === 'cancel_charge') {
+      if (req.method !== 'POST') {
+        res.status(405).json({ message: 'Use POST para cancelar cobrança.' });
+        return;
+      }
+      const auth = await requireOfficeMember(req, supabaseUrl, serviceKey, ['admin', 'finance', 'member', 'staff']);
+      if (!auth.ok) {
+        res.status(auth.status).json({ message: auth.error });
+        return;
+      }
+
+      const txId = typeof body.txId === 'string' ? body.txId.trim() : '';
+      if (!txId) {
+        res.status(400).json({ message: 'Identificador da parcela (txId) é obrigatório.' });
+        return;
+      }
+
+      const tx = await loadOfficeTransaction(supabaseUrl, serviceKey, txId, auth.officeId);
+      if (!tx) {
+        res.status(404).json({ message: 'Parcela não encontrada para este escritório.' });
+        return;
+      }
+
+      const asaasId =
+        (typeof body.asaasPaymentId === 'string' && body.asaasPaymentId.trim()) ||
+        extractAsaasIdFromNotes(tx.notes);
+      const cfg = await resolveAsaasConfig(supabaseUrl, serviceKey, auth.officeId);
+
+      let asaasCancelled = false;
+      if (asaasId && cfg.apiKey) {
+        const delRes = await asaasFetch(cfg.apiUrl, cfg.apiKey, `/payments/${encodeURIComponent(asaasId)}`, {
+          method: 'DELETE',
+        });
+        if (!delRes.ok && delRes.status !== 404) {
+          res.status(400).json({
+            message: extractErrorMessage(delRes.data, 'Falha ao cancelar cobrança no Asaas.'),
+          });
+          return;
+        }
+        asaasCancelled = true;
+      }
+
+      const patchRes = await supabaseRest(
+        supabaseUrl,
+        serviceKey,
+        `finance_transactions?id=eq.${encodeURIComponent(txId)}`,
+        {
+          method: 'PATCH',
+          headers: { Prefer: 'return=minimal' },
+          body: JSON.stringify({
+            status: 'cancelled',
+            notes: asaasId ? replaceOrAppendAsaasStatus(tx.notes, 'DELETED') : tx.notes,
+          }),
+        },
+      );
+      if (!patchRes.ok) {
+        res.status(500).json({ message: 'Falha ao cancelar parcela no financeiro.' });
+        return;
+      }
+
+      res.status(200).json({
+        ok: true,
+        txId,
+        asaasCancelled,
+      });
+      return;
+    }
+
+    if (action === 'mark_paid') {
+      if (req.method !== 'POST') {
+        res.status(405).json({ message: 'Use POST para dar baixa na parcela.' });
+        return;
+      }
+      const auth = await requireOfficeMember(req, supabaseUrl, serviceKey, ['admin', 'finance', 'member', 'staff']);
+      if (!auth.ok) {
+        res.status(auth.status).json({ message: auth.error });
+        return;
+      }
+
+      const txId = typeof body.txId === 'string' ? body.txId.trim() : '';
+      if (!txId) {
+        res.status(400).json({ message: 'Identificador da parcela (txId) é obrigatório.' });
+        return;
+      }
+
+      const tx = await loadOfficeTransaction(supabaseUrl, serviceKey, txId, auth.officeId);
+      if (!tx) {
+        res.status(404).json({ message: 'Parcela não encontrada para este escritório.' });
+        return;
+      }
+
+      const paymentDate =
+        typeof body.paymentDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.paymentDate.trim())
+          ? body.paymentDate.trim()
+          : new Date().toISOString().slice(0, 10);
+      const effectiveCents = Number(body.amountCents || tx.amount_cents || 0);
+      const asaasId =
+        (typeof body.asaasPaymentId === 'string' && body.asaasPaymentId.trim()) ||
+        extractAsaasIdFromNotes(tx.notes);
+      const cfg = await resolveAsaasConfig(supabaseUrl, serviceKey, auth.officeId);
+
+      let asaasNotified = false;
+      let asaasWarning: string | null = null;
+      if (asaasId && cfg.apiKey && effectiveCents > 0) {
+        const payCashRes = await asaasFetch(
+          cfg.apiUrl,
+          cfg.apiKey,
+          `/payments/${encodeURIComponent(asaasId)}/receiveInCash`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              paymentDate,
+              value: Number((effectiveCents / 100).toFixed(2)),
+              notifyCustomer: Boolean(body.notifyCustomer),
+            }),
+          },
+        ).catch(() => ({ ok: false, status: 500, data: null }));
+        if (payCashRes.ok) {
+          asaasNotified = true;
+        } else {
+          asaasWarning = extractErrorMessage(
+            payCashRes.data,
+            'Baixa registrada no CRM, mas o Asaas não permitiu confirmar recebimento em dinheiro.',
+          );
+        }
+      }
+
+      const patchRes = await supabaseRest(
+        supabaseUrl,
+        serviceKey,
+        `finance_transactions?id=eq.${encodeURIComponent(txId)}`,
+        {
+          method: 'PATCH',
+          headers: { Prefer: 'return=minimal' },
+          body: JSON.stringify({
+            status: 'paid',
+            paid_at: new Date().toISOString(),
+            occurred_on: paymentDate,
+            notes: asaasId ? replaceOrAppendAsaasStatus(tx.notes, 'RECEIVED_IN_CASH') : tx.notes,
+          }),
+        },
+      );
+      if (!patchRes.ok) {
+        res.status(500).json({ message: 'Falha ao registrar baixa da parcela no financeiro.' });
+        return;
+      }
+
+      res.status(200).json({
+        ok: true,
+        txId,
+        asaasNotified,
+        asaasWarning,
       });
       return;
     }

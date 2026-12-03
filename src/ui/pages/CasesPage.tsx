@@ -1,4 +1,4 @@
-import { ClipboardCheck, Plus, Scale } from 'lucide-react';
+import { CheckCircle2, ClipboardCheck, Plus, Scale, Users } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 
@@ -70,6 +70,27 @@ export function CasesPage() {
   const [selectedTemplate, setSelectedTemplate] = useState('usucapiao');
   const [applyingTemplate, setApplyingTemplate] = useState(false);
 
+  // Bulk assignment
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkResponsibleId, setBulkResponsibleId] = useState('');
+  const [bulkSaving, setBulkSaving] = useState(false);
+  const [bulkFeedback, setBulkFeedback] = useState<string | null>(null);
+
+  const canManageResponsible = role === 'admin' || role === 'staff';
+
+  const memberNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of members) {
+      map.set(m.user_id, m.display_name || m.email || m.user_id);
+    }
+    return map;
+  }, [members]);
+
+  const unassignedCount = useMemo(
+    () => rows.filter((r) => !r.responsible_user_id).length,
+    [rows],
+  );
+
   const ordered = useMemo(() => {
     const needle = q.trim().toLowerCase();
     let out = rows;
@@ -78,8 +99,12 @@ export function CasesPage() {
       out = out.filter((r) => (r.status || '').toLowerCase().includes(statusFilter.toLowerCase()));
     }
 
-    if (role === 'admin' && responsibleFilter !== 'all') {
-      out = out.filter((r) => (r.responsible_user_id || '') === responsibleFilter);
+    if (canManageResponsible && responsibleFilter !== 'all') {
+      if (responsibleFilter === 'unassigned') {
+        out = out.filter((r) => !r.responsible_user_id);
+      } else {
+        out = out.filter((r) => (r.responsible_user_id || '') === responsibleFilter);
+      }
     }
 
     if (needle) {
@@ -90,7 +115,7 @@ export function CasesPage() {
     }
 
     return out;
-  }, [rows, q, statusFilter, role, responsibleFilter]);
+  }, [rows, q, statusFilter, canManageResponsible, responsibleFilter]);
 
   async function load() {
     setLoading(true);
@@ -125,7 +150,7 @@ export function CasesPage() {
       // role/members
       const r = await getMyOfficeRole().catch(() => '');
       setRole(r);
-      if (r === 'admin') {
+      if (r === 'admin' || r === 'staff') {
         const officeId = await getMyOfficeId().catch(() => null);
         if (officeId) {
           const ms = await listOfficeMemberProfiles(officeId).catch(() => []);
@@ -207,6 +232,47 @@ export function CasesPage() {
     }
     setApplyingTemplate(false);
     setChecklistModalCaseId(null);
+  }
+
+  function toggleSelectCase(id: string) {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  }
+
+  function toggleSelectAllVisible() {
+    const visibleIds = ordered.map((c) => c.id);
+    const allSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedIds.includes(id));
+    if (allSelected) {
+      setSelectedIds((prev) => prev.filter((id) => !visibleIds.includes(id)));
+    } else {
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...visibleIds])));
+    }
+  }
+
+  async function handleBulkAssign() {
+    if (!bulkResponsibleId || selectedIds.length === 0) return;
+    setBulkSaving(true);
+    setError(null);
+    setBulkFeedback(null);
+    try {
+      const sb = requireSupabase();
+      const ids = [...selectedIds];
+      for (let i = 0; i < ids.length; i += 100) {
+        const chunk = ids.slice(i, i + 100);
+        const { error: upErr } = await sb
+          .from('cases')
+          .update({ responsible_user_id: bulkResponsibleId } as any)
+          .in('id', chunk);
+        if (upErr) throw new Error(upErr.message);
+      }
+      const targetName = memberNameMap.get(bulkResponsibleId) || 'advogado selecionado';
+      setSelectedIds([]);
+      setBulkFeedback(`${ids.length} caso(s) atribuído(s) para ${targetName}.`);
+      await load();
+    } catch (err: any) {
+      setError(err?.message || 'Falha ao atribuir casos em lote.');
+    } finally {
+      setBulkSaving(false);
+    }
   }
 
   return (
@@ -392,22 +458,85 @@ export function CasesPage() {
               <option value="and">Em andamento</option>
               <option value="encerr">Encerrados</option>
             </select>
-            {role === 'admin' ? (
+            {canManageResponsible ? (
+              <>
+                <select
+                  className="select !mt-0 !text-sm"
+                  value={responsibleFilter}
+                  onChange={(e) => setResponsibleFilter(e.target.value)}
+                >
+                  <option value="all">Todos responsáveis</option>
+                  <option value="unassigned">Sem responsável ({unassignedCount})</option>
+                  {members.map((m) => (
+                    <option key={m.user_id} value={m.user_id}>
+                      {m.display_name || m.email || m.user_id}
+                    </option>
+                  ))}
+                </select>
+                {unassignedCount > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setResponsibleFilter((prev) => (prev === 'unassigned' ? 'all' : 'unassigned'))
+                    }
+                    className={`rounded-xl border px-3 py-2 text-xs font-semibold transition-colors ${
+                      responsibleFilter === 'unassigned'
+                        ? 'border-amber-400/50 bg-amber-400/20 text-amber-200'
+                        : 'border-amber-400/25 bg-amber-400/10 text-amber-200/90 hover:bg-amber-400/20'
+                    }`}
+                  >
+                    Sem responsável ({unassignedCount})
+                  </button>
+                ) : null}
+              </>
+            ) : null}
+          </div>
+        </div>
+
+        {bulkFeedback ? (
+          <div className="mt-3 flex items-center gap-2 rounded-xl border border-emerald-400/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+            <span>{bulkFeedback}</span>
+          </div>
+        ) : null}
+
+        {canManageResponsible && selectedIds.length > 0 ? (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-400/30 bg-sky-500/10 p-3">
+            <div className="flex items-center gap-2 text-xs font-semibold text-sky-100">
+              <Users className="h-4 w-4 text-sky-300" />
+              <span>{selectedIds.length} caso(s) selecionado(s)</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
               <select
-                className="select !mt-0 !text-sm"
-                value={responsibleFilter}
-                onChange={(e) => setResponsibleFilter(e.target.value)}
+                className="select !mt-0 !w-auto !py-1.5 !text-xs"
+                value={bulkResponsibleId}
+                onChange={(e) => setBulkResponsibleId(e.target.value)}
               >
-                <option value="all">Todos responsáveis</option>
+                <option value="">Escolher advogado responsável…</option>
                 {members.map((m) => (
                   <option key={m.user_id} value={m.user_id}>
                     {m.display_name || m.email || m.user_id}
                   </option>
                 ))}
               </select>
-            ) : null}
+              <button
+                type="button"
+                disabled={bulkSaving || !bulkResponsibleId}
+                onClick={() => void handleBulkAssign()}
+                className="btn-primary !px-3 !py-1.5 !text-xs"
+              >
+                {bulkSaving ? 'Atribuindo…' : `Atribuir (${selectedIds.length})`}
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedIds([])}
+                className="btn-ghost !px-2.5 !py-1.5 !text-xs"
+              >
+                Limpar
+              </button>
+            </div>
           </div>
-        </div>
+        ) : null}
 
         <div className="mt-4">
           {loading ? <div className="text-sm text-white/70">Carregando…</div> : null}
@@ -420,38 +549,71 @@ export function CasesPage() {
               <table className="w-full text-left text-sm">
                 <thead className="text-xs text-white/50">
                   <tr>
+                    {canManageResponsible ? (
+                      <th className="w-10 px-3 py-3">
+                        <input
+                          type="checkbox"
+                          aria-label="Selecionar todos os casos visíveis"
+                          checked={ordered.length > 0 && ordered.every((c) => selectedIds.includes(c.id))}
+                          onChange={toggleSelectAllVisible}
+                          className="h-4 w-4 rounded border-white/25 bg-slate-950"
+                        />
+                      </th>
+                    ) : null}
                     <th className="px-4 py-3">Título</th>
                     <th className="px-4 py-3">Cliente</th>
+                    <th className="px-4 py-3">Responsável</th>
                     <th className="px-4 py-3">Status</th>
                     <th className="px-4 py-3" />
                   </tr>
                 </thead>
                 <tbody>
-                  {ordered.map((c) => (
-                    <tr key={c.id} className="border-t border-white/10">
-                      <td className="px-4 py-3 font-medium text-white">
-                        <div>
-                          <div>{c.title}</div>
-                          <div className="mt-1 text-xs text-white/50">
-                            {c.process_number ? `CNJ: ${c.process_number}` : 'CNJ: —'}{c.area ? ` · ${c.area}` : ''}
+                  {ordered.map((c) => {
+                    const respLabel = c.responsible_user_id ? memberNameMap.get(c.responsible_user_id) || 'Atribuído' : null;
+                    return (
+                      <tr key={c.id} className="border-t border-white/10">
+                        {canManageResponsible ? (
+                          <td className="px-3 py-3">
+                            <input
+                              type="checkbox"
+                              aria-label={`Selecionar caso ${c.title}`}
+                              checked={selectedIds.includes(c.id)}
+                              onChange={() => toggleSelectCase(c.id)}
+                              className="h-4 w-4 rounded border-white/25 bg-slate-950"
+                            />
+                          </td>
+                        ) : null}
+                        <td className="px-4 py-3 font-medium text-white">
+                          <div>
+                            <div>{c.title}</div>
+                            <div className="mt-1 text-xs text-white/50">
+                              {c.process_number ? `CNJ: ${c.process_number}` : 'CNJ: —'}{c.area ? ` · ${c.area}` : ''}
+                            </div>
                           </div>
-                        </div>
-                      </td>
-                      <td className="px-4 py-3 text-white/70">{c.client?.name || '—'}</td>
-                      <td className="px-4 py-3">
-                        <span className={statusBadge(c.status)}>{getStatusLabel(c.status)}</span>
-                      </td>
-                      <td className="px-4 py-3 text-right">
-                        <Link className="btn-ghost !rounded-lg !px-3 !py-1.5 !text-xs" to={`/app/casos/${c.id}`}>
-                          Abrir
-                        </Link>
-                      </td>
-                    </tr>
-                  ))}
+                        </td>
+                        <td className="px-4 py-3 text-white/70">{c.client?.name || '—'}</td>
+                        <td className="px-4 py-3 text-xs">
+                          {respLabel ? (
+                            <span className="text-sky-200">{respLabel}</span>
+                          ) : (
+                            <span className="text-amber-300/80">Sem responsável</span>
+                          )}
+                        </td>
+                        <td className="px-4 py-3">
+                          <span className={statusBadge(c.status)}>{getStatusLabel(c.status)}</span>
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <Link className="btn-ghost !rounded-lg !px-3 !py-1.5 !text-xs" to={`/app/casos/${c.id}`}>
+                            Abrir
+                          </Link>
+                        </td>
+                      </tr>
+                    );
+                  })}
 
                   {ordered.length === 0 ? (
                     <tr>
-                      <td className="px-4 py-6 text-sm text-white/60" colSpan={4}>
+                      <td className="px-4 py-6 text-sm text-white/60" colSpan={canManageResponsible ? 6 : 5}>
                         Nenhum caso cadastrado.
                       </td>
                     </tr>
@@ -462,27 +624,37 @@ export function CasesPage() {
 
             {/* Mobile cards */}
             <div className="grid gap-3 md:hidden">
-              {ordered.map((c) => (
-                <Link
-                  key={c.id}
-                  to={`/app/casos/${c.id}`}
-                  className="rounded-2xl border border-white/10 bg-white/5 p-4 hover:bg-white/10"
-                >
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <div className="text-sm font-semibold text-white">{c.title}</div>
-                      <div className="mt-1 text-xs text-white/60">{c.client?.name || '—'}</div>
-                      <div className="mt-1 text-xs text-white/50">
-                        {c.process_number ? `CNJ: ${c.process_number}` : 'CNJ: —'}{c.area ? ` · ${c.area}` : ''}
+              {ordered.map((c) => {
+                const respLabel = c.responsible_user_id ? memberNameMap.get(c.responsible_user_id) || 'Atribuído' : null;
+                return (
+                  <Link
+                    key={c.id}
+                    to={`/app/casos/${c.id}`}
+                    className="rounded-2xl border border-white/10 bg-white/5 p-4 hover:bg-white/10"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <div className="text-sm font-semibold text-white">{c.title}</div>
+                        <div className="mt-1 text-xs text-white/60">{c.client?.name || '—'}</div>
+                        <div className="mt-1 text-xs text-white/50">
+                          {c.process_number ? `CNJ: ${c.process_number}` : 'CNJ: —'}{c.area ? ` · ${c.area}` : ''}
+                        </div>
+                        <div className="mt-1 text-xs">
+                          {respLabel ? (
+                            <span className="text-sky-200">Resp.: {respLabel}</span>
+                          ) : (
+                            <span className="text-amber-300/80">Sem responsável</span>
+                          )}
+                        </div>
                       </div>
+                      <span className={statusBadge(c.status)}>{getStatusLabel(c.status)}</span>
                     </div>
-                    <span className={statusBadge(c.status)}>{getStatusLabel(c.status)}</span>
-                  </div>
-                  <div className="mt-3 inline-flex items-center gap-2 text-xs font-semibold text-amber-200">
-                    Abrir →
-                  </div>
-                </Link>
-              ))}
+                    <div className="mt-3 inline-flex items-center gap-2 text-xs font-semibold text-amber-200">
+                      Abrir →
+                    </div>
+                  </Link>
+                );
+              })}
 
               {ordered.length === 0 ? <div className="text-sm text-white/60">Nenhum caso cadastrado.</div> : null}
             </div>
