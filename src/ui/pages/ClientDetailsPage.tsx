@@ -104,6 +104,7 @@ type CaseLite = {
   process_number: string | null;
   area: string | null;
   created_at: string;
+  responsible_user_id?: string | null;
 };
 
 type ClientMessageRow = {
@@ -187,7 +188,7 @@ export function ClientDetailsPage() {
           sb.from('clients').select('id,office_id,name,birth_date,phone,whatsapp,email,notes,user_id,created_at,cpf,cnpj,rg,profession,civil_status,address_street,address_number,address_complement,address_neighborhood,address_city,address_state,address_cep,portal_pin').eq('id', clientId).maybeSingle(),
           sb
             .from('cases')
-            .select('id,title,status,process_number,area,created_at')
+            .select('id,title,status,process_number,area,created_at,responsible_user_id')
             .eq('client_id', clientId)
             .order('created_at', { ascending: false }),
           sb

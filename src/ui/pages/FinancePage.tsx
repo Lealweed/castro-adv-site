@@ -5,7 +5,15 @@ import { RefreshCw, ExternalLink, CheckCircle2, History, Landmark, Wallet } from
 import { Card } from '@/ui/widgets/Card';
 import { getMyOfficeRole } from '@/lib/roles';
 import { getAuthedUser } from '@/lib/supabaseDb';
-import { extractAsaasInfo, getAsaasHistory, syncAsaasToCrm, type AsaasHistory, type AsaasSyncResult } from '@/lib/asaas';
+import {
+  extractAsaasInfo,
+  getAsaasHistory,
+  listAsaasAccounts,
+  syncAsaasToCrm,
+  type AsaasAccountSummary,
+  type AsaasHistory,
+  type AsaasSyncResult,
+} from '@/lib/asaas';
 import {
   brlToCents,
   centsToBRL,
@@ -62,25 +70,33 @@ export function FinancePage() {
   const [pdvDesc, setPdvDesc] = useState('');
   const [syncingAsaas, setSyncingAsaas] = useState(false);
   const [asaasSyncResult, setAsaasSyncResult] = useState<AsaasSyncResult | null>(null);
+  const [asaasAccounts, setAsaasAccounts] = useState<AsaasAccountSummary[]>([]);
+  const [selectedHistoryAccountId, setSelectedHistoryAccountId] = useState<string>('');
+  const [asaasAccountFilter, setAsaasAccountFilter] = useState<string>('all');
   const [showAsaasHistory, setShowAsaasHistory] = useState(false);
   const [asaasHistoryLoading, setAsaasHistoryLoading] = useState(false);
   const [asaasHistory, setAsaasHistory] = useState<AsaasHistory | null>(null);
   const [asaasHistoryTab, setAsaasHistoryTab] = useState<'payments' | 'statement' | 'transfers'>('payments');
 
+  async function loadAsaasHistoryFor(accountId?: string) {
+    setAsaasHistoryLoading(true);
+    setError(null);
+    try {
+      const hist = await getAsaasHistory(accountId || undefined);
+      setAsaasHistory(hist);
+      if (hist.accountId) setSelectedHistoryAccountId(hist.accountId);
+    } catch (err: any) {
+      setError(err?.message || 'Falha ao consultar histórico do Asaas.');
+    } finally {
+      setAsaasHistoryLoading(false);
+    }
+  }
+
   async function handleToggleAsaasHistory() {
     const next = !showAsaasHistory;
     setShowAsaasHistory(next);
     if (next && !asaasHistory) {
-      setAsaasHistoryLoading(true);
-      setError(null);
-      try {
-        const hist = await getAsaasHistory();
-        setAsaasHistory(hist);
-      } catch (err: any) {
-        setError(err?.message || 'Falha ao consultar histórico do Asaas.');
-      } finally {
-        setAsaasHistoryLoading(false);
-      }
+      await loadAsaasHistoryFor(selectedHistoryAccountId || undefined);
     }
   }
 
@@ -92,7 +108,7 @@ export function FinancePage() {
       const result = await syncAsaasToCrm();
       setAsaasSyncResult(result);
       if (showAsaasHistory) {
-        const hist = await getAsaasHistory().catch(() => null);
+        const hist = await getAsaasHistory(selectedHistoryAccountId || undefined).catch(() => null);
         if (hist) setAsaasHistory(hist);
       }
       await load();
@@ -108,10 +124,20 @@ export function FinancePage() {
     setError(null);
 
     try {
-      const [data, role, me] = await Promise.all([listFinanceTx(50), getMyOfficeRole().catch(() => ''), getAuthedUser()]);
+      const [data, role, me, accs] = await Promise.all([
+        listFinanceTx(50),
+        getMyOfficeRole().catch(() => ''),
+        getAuthedUser(),
+        listAsaasAccounts().catch(() => [] as AsaasAccountSummary[]),
+      ]);
       setMyRole(role || '');
       setMeId(me.id);
       setRows(data);
+      setAsaasAccounts(accs);
+      if (!selectedHistoryAccountId && accs.length > 0) {
+        const def = accs.find((a) => a.isDefault) || accs[0];
+        if (def) setSelectedHistoryAccountId(def.id);
+      }
       setLoading(false);
     } catch (err: any) {
       setError(err?.message || 'Falha ao carregar financeiro.');
@@ -190,13 +216,22 @@ export function FinancePage() {
       out = out.filter((r) => r.status === statusFilter);
     }
 
+    if (asaasAccountFilter !== 'all') {
+      out = out.filter((r) => {
+        const info = extractAsaasInfo(r.notes);
+        if (!info.isAsaas) return false;
+        if (info.accountId) return info.accountId === asaasAccountFilter;
+        return asaasAccountFilter === 'default';
+      });
+    }
+
     if (search.trim()) {
       const q = search.trim().toLowerCase();
       out = out.filter((r) => (r.description || '').toLowerCase().includes(q));
     }
 
     return out;
-  }, [roleScopedRows, statusFilter, search]);
+  }, [roleScopedRows, statusFilter, asaasAccountFilter, search]);
 
   const pdvSummary = useMemo(() => {
     const today = todayStr();
@@ -412,14 +447,33 @@ export function FinancePage() {
                 </div>
               ) : null}
             </div>
-            {typeof asaasHistory?.account?.walletBalance === 'number' ? (
-              <div className="rounded-xl border border-emerald-400/30 bg-emerald-400/10 px-4 py-2 text-right">
-                <div className="text-[10px] uppercase tracking-wider text-emerald-200/70">Saldo em Conta Asaas</div>
-                <div className="text-lg font-bold text-emerald-300 tabular-nums">
-                  {asaasHistory.account.walletBalance.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}
+            <div className="flex flex-wrap items-center gap-3">
+              {asaasAccounts.length > 1 ? (
+                <select
+                  className="select !mt-0 !w-auto !py-1.5 !text-xs"
+                  value={selectedHistoryAccountId}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    setSelectedHistoryAccountId(id);
+                    void loadAsaasHistoryFor(id);
+                  }}
+                >
+                  {asaasAccounts.map((acc) => (
+                    <option key={acc.id} value={acc.id}>
+                      {acc.label}
+                    </option>
+                  ))}
+                </select>
+              ) : null}
+              {typeof asaasHistory?.account?.walletBalance === 'number' ? (
+                <div className="rounded-xl border border-emerald-400/30 bg-emerald-400/10 px-4 py-2 text-right">
+                  <div className="text-[10px] uppercase tracking-wider text-emerald-200/70">Saldo em Conta Asaas</div>
+                  <div className="text-lg font-bold text-emerald-300 tabular-nums">
+                    {asaasHistory.account.walletBalance.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}
+                  </div>
                 </div>
-              </div>
-            ) : null}
+              ) : null}
+            </div>
           </div>
 
           <div className="mt-4 flex flex-wrap gap-2">
@@ -572,7 +626,7 @@ export function FinancePage() {
 
       {!isOperator ? (
       <>
-      <div className="grid gap-3 md:grid-cols-3">
+      <div className={`grid gap-3 ${asaasAccounts.length > 1 ? 'md:grid-cols-4' : 'md:grid-cols-3'}`}>
         <div className="rounded-2xl border border-white/10 bg-white/5 p-3">
           <div className="text-[11px] text-white/60">Buscar lançamento</div>
           <input className="input !mt-1" placeholder="Ex.: honorário, custas..." value={search} onChange={(e) => setSearch(e.target.value)} />
@@ -585,6 +639,19 @@ export function FinancePage() {
             <option value="paid">Pago</option>
           </select>
         </div>
+        {asaasAccounts.length > 1 ? (
+          <div className="rounded-2xl border border-white/10 bg-white/5 p-3">
+            <div className="text-[11px] text-white/60">Conta Asaas</div>
+            <select className="select !mt-1" value={asaasAccountFilter} onChange={(e) => setAsaasAccountFilter(e.target.value)}>
+              <option value="all">Todas as contas</option>
+              {asaasAccounts.map((acc) => (
+                <option key={acc.id} value={acc.id}>
+                  {acc.label}
+                </option>
+              ))}
+            </select>
+          </div>
+        ) : null}
         <div className="rounded-2xl border border-white/10 bg-white/5 p-3">
           <div className="text-[11px] text-white/60">Saldo líquido (pago)</div>
           <div className={`mt-2 text-2xl font-semibold ${summary.netPaid >= 0 ? 'text-emerald-200' : 'text-red-200'}`}>{centsToBRL(summary.netPaid)}</div>
@@ -739,7 +806,7 @@ export function FinancePage() {
                       </span>
                       {asaas.isAsaas ? (
                         <span className="badge border-sky-400/30 bg-sky-400/10 text-sky-200">
-                          Asaas
+                          {asaas.accountLabel ? `Asaas · ${asaas.accountLabel}` : 'Asaas'}
                         </span>
                       ) : null}
                     </div>

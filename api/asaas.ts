@@ -18,12 +18,31 @@ type AsaasEnvironment = 'production' | 'sandbox';
 type BillingType = 'PIX' | 'BOLETO' | 'CREDIT_CARD' | 'UNDEFINED';
 
 interface AsaasConfig {
+  id: string;
+  label: string;
   apiKey: string;
   apiUrl: string;
   environment: AsaasEnvironment;
+  isDefault: boolean;
+  defaultUserId: string | null;
+}
+
+interface AsaasAccountStored {
+  id: string;
+  label: string;
+  apiKey: string;
+  apiUrl: string;
+  environment: AsaasEnvironment;
+  isDefault: boolean;
+  defaultUserId: string | null;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
 }
 
 interface AsaasStatusResponse {
+  id?: string;
+  label?: string;
   configured: boolean;
   connected: boolean;
   environment: AsaasEnvironment;
@@ -109,25 +128,25 @@ function parseBody(body: unknown): Record<string, unknown> {
   return typeof body === 'object' ? (body as Record<string, unknown>) : {};
 }
 
-function resolveAction(req: ApiReq, body: Record<string, unknown>): string {
-  const queryAction = req.query?.action;
-  if (typeof queryAction === 'string' && queryAction.trim()) {
-    return queryAction.trim().toLowerCase();
-  }
-  if (Array.isArray(queryAction) && queryAction[0]) {
-    return String(queryAction[0]).trim().toLowerCase();
-  }
+function getQueryParam(req: ApiReq, key: string): string | null {
+  const direct = req.query?.[key];
+  if (typeof direct === 'string' && direct.trim()) return direct.trim();
+  if (Array.isArray(direct) && direct[0]) return String(direct[0]).trim();
   if (req.url) {
     try {
       const parsed = new URL(req.url, 'https://localhost');
-      const fromUrl = parsed.searchParams.get('action');
-      if (fromUrl && fromUrl.trim()) {
-        return fromUrl.trim().toLowerCase();
-      }
+      const v = parsed.searchParams.get(key);
+      if (v && v.trim()) return v.trim();
     } catch {
-      // ignore malformed URL
+      // ignore malformed url
     }
   }
+  return null;
+}
+
+function resolveAction(req: ApiReq, body: Record<string, unknown>): string {
+  const qAction = getQueryParam(req, 'action');
+  if (qAction) return qAction.toLowerCase();
   if (typeof body.action === 'string' && body.action.trim()) {
     return body.action.trim().toLowerCase();
   }
@@ -160,6 +179,35 @@ function extractAsaasIdFromNotes(notes: string | null | undefined): string | nul
   return match?.[1]?.trim() || null;
 }
 
+function extractAsaasAccountIdFromNotes(notes: string | null | undefined): string | null {
+  if (!notes) return null;
+  const match = String(notes).match(/\[asaas_account:([^\]]+)\]/i);
+  return match?.[1]?.trim() || null;
+}
+
+function buildCustomerTag(accountId: string, asaasCustomerId: string): string {
+  if (!accountId || accountId === 'default') {
+    return `[asaas_customer_id:${asaasCustomerId}]`;
+  }
+  return `[asaas_customer_id:${accountId}:${asaasCustomerId}]`;
+}
+
+function extractCustomerIdFromNotes(notes: string | null | undefined, accountId: string): string | null {
+  if (!notes) return null;
+  const text = String(notes);
+  if (accountId && accountId !== 'default') {
+    const escaped = accountId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const scopedMatch = text.match(new RegExp(`\\[asaas_customer_id:${escaped}:([^\\]]+)\\]`, 'i'));
+    return scopedMatch?.[1]?.trim() || null;
+  }
+
+  const scopedDefaultMatch = text.match(/\[asaas_customer_id:default:([^\]]+)\]/i);
+  if (scopedDefaultMatch?.[1]) return scopedDefaultMatch[1].trim();
+
+  const legacyMatch = text.match(/\[asaas_customer_id:([^:\]]+)\]/i);
+  return legacyMatch?.[1]?.trim() || null;
+}
+
 function replaceOrAppendAsaasStatus(notes: string | null | undefined, nextStatus: string): string {
   const base = String(notes || '').trim();
   const statusTag = `[asaas_status:${nextStatus}]`;
@@ -168,6 +216,17 @@ function replaceOrAppendAsaasStatus(notes: string | null | undefined, nextStatus
     return base.replace(/\[asaas_status:[^\]]+\]/i, statusTag);
   }
   return `${base} | ${statusTag}`;
+}
+
+function slugifyAccountId(label: string): string {
+  const base = label
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 24);
+  return `${base || 'conta'}_${Date.now().toString(36)}`;
 }
 
 interface OfficeTxRecord {
@@ -350,42 +409,171 @@ async function requireOfficeMember(
   };
 }
 
-async function resolveAsaasConfig(
+function normalizeStoredAccount(raw: Record<string, unknown>): AsaasAccountStored | null {
+  const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : '';
+  const apiKey = cleanApiKey(typeof raw.apiKey === 'string' ? raw.apiKey : '');
+  if (!id || !apiKey) return null;
+  const environment: AsaasEnvironment =
+    raw.environment === 'sandbox' || String(raw.apiUrl || '').includes('sandbox') ? 'sandbox' : 'production';
+  const apiUrl = String(
+    typeof raw.apiUrl === 'string' && raw.apiUrl.trim()
+      ? raw.apiUrl
+      : environment === 'sandbox'
+        ? 'https://sandbox.asaas.com/api/v3'
+        : 'https://api.asaas.com/v3',
+  )
+    .trim()
+    .replace(/\/+$/, '');
+
+  return {
+    id,
+    label: typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : 'Conta Asaas',
+    apiKey,
+    apiUrl,
+    environment,
+    isDefault: Boolean(raw.isDefault),
+    defaultUserId: typeof raw.defaultUserId === 'string' && raw.defaultUserId.trim() ? raw.defaultUserId.trim() : null,
+    active: raw.active === undefined ? true : Boolean(raw.active),
+    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : new Date().toISOString(),
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
+  };
+}
+
+async function loadOfficeAsaasAccounts(
   supabaseUrl: string,
   serviceKey: string,
   officeId: string | null,
-): Promise<AsaasConfig> {
+): Promise<AsaasAccountStored[]> {
   if (officeId) {
-    const cfgRes = await supabaseRest<Array<{ payload?: Record<string, unknown> }>>(
+    const v2Res = await supabaseRest<Array<{ payload?: { accounts?: unknown } }>>(
       supabaseUrl,
       serviceKey,
-      `integration_events?office_id=eq.${encodeURIComponent(officeId)}&event_type=eq.asaas_config&order=created_at.desc&limit=1&select=payload`,
+      `integration_events?office_id=eq.${encodeURIComponent(officeId)}&event_type=eq.asaas_accounts_v2&order=created_at.desc&limit=1&select=payload`,
     );
-    const payload = Array.isArray(cfgRes.data) ? cfgRes.data[0]?.payload : undefined;
+    const v2Row = Array.isArray(v2Res.data) ? v2Res.data[0] : undefined;
+    if (v2Row?.payload && Array.isArray(v2Row.payload.accounts)) {
+      const parsed = v2Row.payload.accounts
+        .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+        .map(normalizeStoredAccount)
+        .filter((x): x is AsaasAccountStored => Boolean(x && x.active));
+      return parsed;
+    }
+
+    const legacyRes = await supabaseRest<Array<{ payload?: Record<string, unknown>; created_at?: string }>>(
+      supabaseUrl,
+      serviceKey,
+      `integration_events?office_id=eq.${encodeURIComponent(officeId)}&event_type=eq.asaas_config&order=created_at.desc&limit=1&select=payload,created_at`,
+    );
+    const legacyRow = Array.isArray(legacyRes.data) ? legacyRes.data[0] : undefined;
+    const payload = legacyRow?.payload;
     if (payload && typeof payload === 'object') {
       const storedKey = cleanApiKey(typeof payload.apiKey === 'string' ? payload.apiKey : '');
       const storedUrl = String(typeof payload.apiUrl === 'string' ? payload.apiUrl : 'https://api.asaas.com/v3')
         .trim()
         .replace(/\/+$/, '');
       if (storedKey) {
-        return {
-          apiKey: storedKey,
-          apiUrl: storedUrl,
-          environment: storedUrl.includes('sandbox') ? 'sandbox' : 'production',
-        };
+        return [
+          {
+            id: 'default',
+            label: 'Conta Principal (Escritório)',
+            apiKey: storedKey,
+            apiUrl: storedUrl,
+            environment: storedUrl.includes('sandbox') ? 'sandbox' : 'production',
+            isDefault: true,
+            defaultUserId: null,
+            active: true,
+            createdAt: legacyRow?.created_at || new Date().toISOString(),
+            updatedAt: typeof payload.updatedAt === 'string' ? payload.updatedAt : new Date().toISOString(),
+          },
+        ];
       }
     }
   }
 
   const envKey = cleanApiKey(process.env.ASAAS_API_KEY);
+  if (!envKey) return [];
   const envUrl = String(process.env.ASAAS_API_URL || 'https://api.asaas.com/v3')
     .trim()
     .replace(/\/+$/, '');
 
+  return [
+    {
+      id: 'default',
+      label: 'Conta Principal (Escritório)',
+      apiKey: envKey,
+      apiUrl: envUrl,
+      environment: envUrl.includes('sandbox') ? 'sandbox' : 'production',
+      isDefault: true,
+      defaultUserId: null,
+      active: true,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    },
+  ];
+}
+
+async function saveOfficeAsaasAccounts(
+  supabaseUrl: string,
+  serviceKey: string,
+  officeId: string,
+  accounts: AsaasAccountStored[],
+  updatedBy: string,
+): Promise<boolean> {
+  const res = await supabaseRest(supabaseUrl, serviceKey, 'integration_events', {
+    method: 'POST',
+    headers: { Prefer: 'return=minimal' },
+    body: JSON.stringify({
+      office_id: officeId,
+      event_type: 'asaas_accounts_v2',
+      entity_type: 'office',
+      entity_id: officeId,
+      processed: true,
+      payload: {
+        accounts,
+        updatedBy,
+        updatedAt: new Date().toISOString(),
+      },
+    }),
+  });
+  return res.ok;
+}
+
+function toAsaasConfig(acc: AsaasAccountStored): AsaasConfig {
   return {
-    apiKey: envKey,
-    apiUrl: envUrl,
-    environment: envUrl.includes('sandbox') ? 'sandbox' : 'production',
+    id: acc.id,
+    label: acc.label,
+    apiKey: acc.apiKey,
+    apiUrl: acc.apiUrl,
+    environment: acc.environment,
+    isDefault: acc.isDefault,
+    defaultUserId: acc.defaultUserId,
+  };
+}
+
+function resolveAsaasAccount(
+  accounts: AsaasAccountStored[],
+  opts?: { accountId?: string | null; responsibleUserId?: string | null },
+): AsaasConfig {
+  const active = accounts.filter((a) => a.active && a.apiKey);
+  if (opts?.accountId) {
+    const exact = active.find((a) => a.id === opts.accountId);
+    if (exact) return toAsaasConfig(exact);
+  }
+  if (opts?.responsibleUserId) {
+    const byLawyer = active.find((a) => a.defaultUserId === opts.responsibleUserId);
+    if (byLawyer) return toAsaasConfig(byLawyer);
+  }
+  const def = active.find((a) => a.isDefault) || active[0];
+  if (def) return toAsaasConfig(def);
+
+  return {
+    id: 'default',
+    label: 'Conta Principal (Escritório)',
+    apiKey: '',
+    apiUrl: 'https://api.asaas.com/v3',
+    environment: 'production',
+    isDefault: true,
+    defaultUserId: null,
   };
 }
 
@@ -450,6 +638,8 @@ async function resolveOfficeActorUserId(
 async function computeStatus(cfg: AsaasConfig): Promise<AsaasStatusResponse> {
   if (!cfg.apiKey) {
     return {
+      id: cfg.id,
+      label: cfg.label,
       configured: false,
       connected: false,
       environment: cfg.environment,
@@ -479,6 +669,8 @@ async function computeStatus(cfg: AsaasConfig): Promise<AsaasStatusResponse> {
       const fallback = await asaasFetch(cfg.apiUrl, cfg.apiKey, '/customers?limit=1');
       if (!fallback.ok) {
         return {
+          id: cfg.id,
+          label: cfg.label,
           configured: true,
           connected: false,
           environment: cfg.environment,
@@ -502,6 +694,8 @@ async function computeStatus(cfg: AsaasConfig): Promise<AsaasStatusResponse> {
       'Conta Asaas Conectada';
 
     return {
+      id: cfg.id,
+      label: cfg.label,
       configured: true,
       connected: true,
       environment: cfg.environment,
@@ -514,6 +708,8 @@ async function computeStatus(cfg: AsaasConfig): Promise<AsaasStatusResponse> {
   } catch (err: unknown) {
     const msg = err instanceof Error && err.message ? err.message : 'Erro ao validar chave no Asaas.';
     return {
+      id: cfg.id,
+      label: cfg.label,
       configured: true,
       connected: false,
       environment: cfg.environment,
@@ -532,6 +728,7 @@ async function upsertAsaasCustomer(
   customer: AsaasCustomerPayload,
   officeId: string | null,
   userId: string | null,
+  accountId: string,
 ): Promise<{ clientId: string | null; created: boolean }> {
   if (!customer?.id || !customer?.name) {
     return { clientId: null, created: false };
@@ -544,7 +741,7 @@ async function upsertAsaasCustomer(
   const email = customer.email ? String(customer.email).trim().toLowerCase() : null;
   const phone = onlyDigits(customer.phone || customer.mobilePhone) || null;
   const whatsapp = onlyDigits(customer.mobilePhone || customer.phone) || null;
-  const asaasTag = `[asaas_customer_id:${asaasCustomerId}]`;
+  const asaasTag = buildCustomerTag(accountId, asaasCustomerId);
 
   type ExistingClient = {
     id: string;
@@ -666,6 +863,8 @@ async function upsertAsaasPayment(
   clientId: string | null,
   officeId: string | null,
   userId: string | null,
+  accountId: string,
+  accountLabel: string,
 ): Promise<'created' | 'updated' | 'skipped'> {
   if (!payment?.id) return 'skipped';
 
@@ -692,6 +891,8 @@ async function upsertAsaasPayment(
   const noteParts = [
     asaasTag,
     `[asaas_status:${payment.status || 'PENDING'}]`,
+    `[asaas_account:${accountId}]`,
+    `[asaas_account_label:${accountLabel}]`,
     payment.invoiceNumber ? `Nº Fatura: ${payment.invoiceNumber}` : null,
     payment.invoiceUrl ? `Fatura: ${payment.invoiceUrl}` : null,
     payment.bankSlipUrl ? `Boleto: ${payment.bankSlipUrl}` : null,
@@ -794,10 +995,7 @@ async function ensureAsaasCustomer(
       cpfCnpj = cpfCnpj || onlyDigits(c.cpf || c.cnpj);
       email = email || c.email || null;
       phone = phone || onlyDigits(c.whatsapp || c.phone) || null;
-      const match = String(c.notes || '').match(/\[asaas_customer_id:([^\]]+)\]/i);
-      if (match?.[1]) {
-        existingAsaasId = match[1].trim();
-      }
+      existingAsaasId = extractCustomerIdFromNotes(c.notes, cfg.id);
     }
   }
 
@@ -850,7 +1048,7 @@ async function ensureAsaasCustomer(
   }
 
   if (input.clientId && asaasCustomerId) {
-    const tag = `[asaas_customer_id:${asaasCustomerId}]`;
+    const tag = buildCustomerTag(cfg.id, asaasCustomerId);
     const cRes = await supabaseRest<Array<{ notes?: string | null; cpf?: string | null; cnpj?: string | null }>>(
       supabaseUrl,
       serviceKey,
@@ -883,6 +1081,216 @@ async function ensureAsaasCustomer(
   return asaasCustomerId;
 }
 
+async function syncSingleAccount(
+  supabaseUrl: string,
+  serviceKey: string,
+  officeId: string,
+  actorUserId: string,
+  cfg: AsaasConfig,
+): Promise<{
+  ok: boolean;
+  accountId: string;
+  accountLabel: string;
+  customersProcessed: number;
+  clientsCreated: number;
+  clientsMatched: number;
+  paymentsProcessed: number;
+  paymentsCreated: number;
+  paymentsUpdated: number;
+  statementImported: number;
+  error?: string;
+}> {
+  const customerMap = new Map<string, string>();
+  let customersProcessed = 0;
+  let clientsCreated = 0;
+  let clientsMatched = 0;
+
+  const limit = 100;
+  for (let page = 0; page < 5; page += 1) {
+    const offset = page * limit;
+    const resCust = await asaasFetch<{ data?: AsaasCustomerPayload[]; hasMore?: boolean }>(
+      cfg.apiUrl,
+      cfg.apiKey,
+      `/customers?limit=${limit}&offset=${offset}`,
+    );
+    if (!resCust.ok) {
+      return {
+        ok: false,
+        accountId: cfg.id,
+        accountLabel: cfg.label,
+        customersProcessed,
+        clientsCreated,
+        clientsMatched,
+        paymentsProcessed: 0,
+        paymentsCreated: 0,
+        paymentsUpdated: 0,
+        statementImported: 0,
+        error: extractErrorMessage(resCust.data, `Falha ao buscar clientes (${cfg.label}).`),
+      };
+    }
+    const items = resCust.data?.data || [];
+    if (items.length === 0) break;
+
+    for (const customer of items) {
+      customersProcessed += 1;
+      const up = await upsertAsaasCustomer(supabaseUrl, serviceKey, customer, officeId, actorUserId, cfg.id);
+      if (up.clientId && customer.id) {
+        customerMap.set(String(customer.id), up.clientId);
+        if (up.created) clientsCreated += 1;
+        else clientsMatched += 1;
+      }
+    }
+
+    if (!resCust.data?.hasMore || items.length < limit) break;
+  }
+
+  let paymentsProcessed = 0;
+  let paymentsCreated = 0;
+  let paymentsUpdated = 0;
+
+  for (let page = 0; page < 5; page += 1) {
+    const offset = page * limit;
+    const resPay = await asaasFetch<{ data?: AsaasPaymentPayload[]; hasMore?: boolean }>(
+      cfg.apiUrl,
+      cfg.apiKey,
+      `/payments?limit=${limit}&offset=${offset}`,
+    );
+    if (!resPay.ok) {
+      return {
+        ok: false,
+        accountId: cfg.id,
+        accountLabel: cfg.label,
+        customersProcessed,
+        clientsCreated,
+        clientsMatched,
+        paymentsProcessed,
+        paymentsCreated,
+        paymentsUpdated,
+        statementImported: 0,
+        error: extractErrorMessage(resPay.data, `Falha ao buscar cobranças (${cfg.label}).`),
+      };
+    }
+    const payments = resPay.data?.data || [];
+    if (payments.length === 0) break;
+
+    for (const payment of payments) {
+      paymentsProcessed += 1;
+      let clientId = payment.customer ? customerMap.get(String(payment.customer)) ?? null : null;
+
+      if (!clientId && payment.customer) {
+        const custRes = await asaasFetch<AsaasCustomerPayload>(
+          cfg.apiUrl,
+          cfg.apiKey,
+          `/customers/${encodeURIComponent(String(payment.customer))}`,
+        ).catch(() => ({ ok: false, status: 500, data: null }));
+        if (custRes.ok && custRes.data?.id) {
+          const up = await upsertAsaasCustomer(
+            supabaseUrl,
+            serviceKey,
+            custRes.data,
+            officeId,
+            actorUserId,
+            cfg.id,
+          );
+          if (up.clientId) {
+            clientId = up.clientId;
+            customerMap.set(String(payment.customer), clientId);
+            customersProcessed += 1;
+            if (up.created) clientsCreated += 1;
+            else clientsMatched += 1;
+          }
+        }
+      }
+
+      const result = await upsertAsaasPayment(
+        supabaseUrl,
+        serviceKey,
+        payment,
+        clientId,
+        officeId,
+        actorUserId,
+        cfg.id,
+        cfg.label,
+      );
+      if (result === 'created') paymentsCreated += 1;
+      else if (result === 'updated') paymentsUpdated += 1;
+    }
+
+    if (!resPay.data?.hasMore || payments.length < limit) break;
+  }
+
+  let statementImported = 0;
+  const ftRes = await asaasFetch<{
+    data?: Array<{
+      id?: string | number;
+      paymentId?: string | null;
+      value?: number;
+      balance?: number;
+      type?: string;
+      date?: string;
+      description?: string;
+    }>;
+  }>(cfg.apiUrl, cfg.apiKey, '/financialTransactions?limit=100&offset=0').catch(() => ({
+    ok: false,
+    status: 500,
+    data: null,
+  }));
+
+  for (const ft of ftRes.data?.data || []) {
+    if (!ft?.id || ft.paymentId) continue;
+    const ftTag = `[asaas_ft_id:${ft.id}]`;
+    const existingFt = await supabaseRest<Array<{ id: string }>>(
+      supabaseUrl,
+      serviceKey,
+      `finance_transactions?select=id&notes=ilike.${encodeURIComponent(`*${ftTag}*`)}&limit=1`,
+    );
+    if (Array.isArray(existingFt.data) && existingFt.data.length > 0) continue;
+
+    const rawVal = Number(ft.value || 0);
+    if (rawVal === 0) continue;
+
+    const txType = rawVal >= 0 ? 'income' : 'expense';
+    const amountCents = Math.round(Math.abs(rawVal) * 100);
+    const occurredOn = ft.date ? String(ft.date).slice(0, 10) : new Date().toISOString().slice(0, 10);
+    const description = (
+      ft.description ? String(ft.description).trim() : `Movimentação Asaas (${ft.type || 'EXTRATO'})`
+    ).slice(0, 240);
+    const notes = `${ftTag} | [asaas_account:${cfg.id}] | [asaas_account_label:${cfg.label}] | [asaas_type:${ft.type || 'EXTRATO'}] | Saldo após: R$ ${Number(ft.balance || 0).toFixed(2)}`;
+
+    await supabaseRest(supabaseUrl, serviceKey, 'finance_transactions', {
+      method: 'POST',
+      headers: { Prefer: 'return=minimal' },
+      body: JSON.stringify({
+        office_id: officeId,
+        user_id: actorUserId,
+        client_id: null,
+        type: txType,
+        status: 'paid',
+        occurred_on: occurredOn,
+        due_date: occurredOn,
+        description,
+        amount_cents: amountCents,
+        payment_method: 'asaas',
+        notes,
+      }),
+    });
+    statementImported += 1;
+  }
+
+  return {
+    ok: true,
+    accountId: cfg.id,
+    accountLabel: cfg.label,
+    customersProcessed,
+    clientsCreated,
+    clientsMatched,
+    paymentsProcessed,
+    paymentsCreated,
+    paymentsUpdated,
+    statementImported,
+  };
+}
+
 export default async function handler(req: ApiReq, res: ApiRes) {
   setCorsHeaders(res);
 
@@ -910,7 +1318,7 @@ export default async function handler(req: ApiReq, res: ApiRes) {
   const action = resolveAction(req, body);
 
   try {
-    // Webhook oficial do Asaas (chamado pelos servidores do Asaas, sem JWT de usuário)
+    // Webhook oficial do Asaas (suporta ?accountId=...)
     if (action === 'webhook') {
       if (req.method !== 'POST') {
         res.status(405).json({ message: 'Use POST para eventos de webhook.' });
@@ -929,12 +1337,14 @@ export default async function handler(req: ApiReq, res: ApiRes) {
         return;
       }
 
+      const webhookAccountId = getQueryParam(req, 'accountId');
       const { officeId, userId } = await resolveDefaultOfficeContext(supabaseUrl, serviceKey);
-      const cfg = await resolveAsaasConfig(supabaseUrl, serviceKey, officeId);
+      const accounts = await loadOfficeAsaasAccounts(supabaseUrl, serviceKey, officeId);
+      const cfg = resolveAsaasAccount(accounts, { accountId: webhookAccountId });
       let clientId: string | null = null;
 
       if (payment.customer) {
-        const asaasTag = `[asaas_customer_id:${payment.customer}]`;
+        const asaasTag = buildCustomerTag(cfg.id, String(payment.customer));
         const cRes = await supabaseRest<Array<{ id?: string }>>(
           supabaseUrl,
           serviceKey,
@@ -949,14 +1359,197 @@ export default async function handler(req: ApiReq, res: ApiRes) {
             `/customers/${encodeURIComponent(String(payment.customer))}`,
           ).catch(() => ({ ok: false, status: 500, data: null }));
           if (custRes.ok && custRes.data?.id) {
-            const upserted = await upsertAsaasCustomer(supabaseUrl, serviceKey, custRes.data, officeId, userId);
+            const upserted = await upsertAsaasCustomer(
+              supabaseUrl,
+              serviceKey,
+              custRes.data,
+              officeId,
+              userId,
+              cfg.id,
+            );
             clientId = upserted.clientId;
           }
         }
       }
 
-      const resultAction = await upsertAsaasPayment(supabaseUrl, serviceKey, payment, clientId, officeId, userId);
-      res.status(200).json({ ok: true, action: resultAction });
+      const resultAction = await upsertAsaasPayment(
+        supabaseUrl,
+        serviceKey,
+        payment,
+        clientId,
+        officeId,
+        userId,
+        cfg.id,
+        cfg.label,
+      );
+      res.status(200).json({ ok: true, action: resultAction, accountId: cfg.id });
+      return;
+    }
+
+    if (action === 'accounts') {
+      const auth = await requireOfficeMember(req, supabaseUrl, serviceKey);
+      if (!auth.ok) {
+        res.status(auth.status).json({ message: auth.error });
+        return;
+      }
+
+      const accounts = await loadOfficeAsaasAccounts(supabaseUrl, serviceKey, auth.officeId);
+      const canInspectFinance = auth.role === 'admin' || auth.role === 'finance';
+
+      if (!canInspectFinance) {
+        const lightList = accounts.map((acc) => ({
+          id: acc.id,
+          label: acc.label,
+          environment: acc.environment,
+          apiUrl: acc.apiUrl,
+          isDefault: acc.isDefault,
+          defaultUserId: acc.defaultUserId,
+          configured: Boolean(acc.apiKey),
+          connected: Boolean(acc.apiKey),
+          maskedKey: null,
+          accountName: null,
+          walletBalance: null,
+          message: 'Conta disponível para emissão de cobranças.',
+          webhookUrl: `/api/asaas?action=webhook&accountId=${encodeURIComponent(acc.id)}`,
+        }));
+        res.status(200).json({ accounts: lightList });
+        return;
+      }
+
+      const detailed = await Promise.all(
+        accounts.map(async (acc) => {
+          const status = await computeStatus(toAsaasConfig(acc));
+          return {
+            ...status,
+            id: acc.id,
+            label: acc.label,
+            isDefault: acc.isDefault,
+            defaultUserId: acc.defaultUserId,
+            webhookUrl: `/api/asaas?action=webhook&accountId=${encodeURIComponent(acc.id)}`,
+          };
+        }),
+      );
+
+      res.status(200).json({ accounts: detailed });
+      return;
+    }
+
+    if (action === 'save_account') {
+      if (req.method !== 'POST') {
+        res.status(405).json({ message: 'Use POST para salvar conta Asaas.' });
+        return;
+      }
+      const auth = await requireOfficeMember(req, supabaseUrl, serviceKey, ['admin']);
+      if (!auth.ok) {
+        res.status(auth.status).json({ message: auth.error });
+        return;
+      }
+
+      const requestedId = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : '';
+      const label = typeof body.label === 'string' ? body.label.trim() : '';
+      const rawKey = cleanApiKey(typeof body.apiKey === 'string' ? body.apiKey : '');
+      const environment: AsaasEnvironment = body.environment === 'sandbox' ? 'sandbox' : 'production';
+      const apiUrl =
+        environment === 'sandbox' ? 'https://sandbox.asaas.com/api/v3' : 'https://api.asaas.com/v3';
+      const defaultUserId =
+        typeof body.defaultUserId === 'string' && body.defaultUserId.trim() ? body.defaultUserId.trim() : null;
+      const requestedDefault = body.isDefault === true;
+
+      if (!label) {
+        res.status(400).json({ message: 'Informe um apelido/nome para identificar a conta (ex: Dra. Zuleide).' });
+        return;
+      }
+
+      const existing = await loadOfficeAsaasAccounts(supabaseUrl, serviceKey, auth.officeId);
+      const currentTarget = requestedId ? existing.find((a) => a.id === requestedId) : undefined;
+      const effectiveKey = rawKey || currentTarget?.apiKey || '';
+
+      if (!effectiveKey) {
+        res.status(400).json({ message: 'Informe uma chave de API do Asaas válida ($aact_...).' });
+        return;
+      }
+
+      const accountId = currentTarget ? currentTarget.id : requestedId || slugifyAccountId(label);
+      const now = new Date().toISOString();
+      const shouldBeDefault = requestedDefault || existing.length === 0;
+
+      const updatedEntry: AsaasAccountStored = {
+        id: accountId,
+        label,
+        apiKey: effectiveKey,
+        apiUrl,
+        environment,
+        isDefault: shouldBeDefault,
+        defaultUserId,
+        active: true,
+        createdAt: currentTarget?.createdAt || now,
+        updatedAt: now,
+      };
+
+      const others = existing.filter((a) => a.id !== accountId);
+      const merged = [...others, updatedEntry];
+      if (shouldBeDefault) {
+        for (const acc of merged) {
+          acc.isDefault = acc.id === accountId;
+        }
+      } else if (!merged.some((a) => a.isDefault) && merged[0]) {
+        merged[0].isDefault = true;
+      }
+
+      const saved = await saveOfficeAsaasAccounts(supabaseUrl, serviceKey, auth.officeId, merged, auth.callerEmail);
+      if (!saved) {
+        res.status(500).json({ message: 'Falha ao salvar a conta Asaas no servidor.' });
+        return;
+      }
+
+      const detailed = await Promise.all(
+        merged.map(async (acc) => {
+          const st = await computeStatus(toAsaasConfig(acc));
+          return {
+            ...st,
+            id: acc.id,
+            label: acc.label,
+            isDefault: acc.isDefault,
+            defaultUserId: acc.defaultUserId,
+            webhookUrl: `/api/asaas?action=webhook&accountId=${encodeURIComponent(acc.id)}`,
+          };
+        }),
+      );
+
+      res.status(200).json({ ok: true, accountId, accounts: detailed });
+      return;
+    }
+
+    if (action === 'delete_account') {
+      if (req.method !== 'POST') {
+        res.status(405).json({ message: 'Use POST para remover conta Asaas.' });
+        return;
+      }
+      const auth = await requireOfficeMember(req, supabaseUrl, serviceKey, ['admin']);
+      if (!auth.ok) {
+        res.status(auth.status).json({ message: auth.error });
+        return;
+      }
+
+      const accountId = typeof body.id === 'string' ? body.id.trim() : '';
+      if (!accountId) {
+        res.status(400).json({ message: 'Informe o identificador da conta a remover.' });
+        return;
+      }
+
+      const existing = await loadOfficeAsaasAccounts(supabaseUrl, serviceKey, auth.officeId);
+      const next = existing.filter((a) => a.id !== accountId);
+      if (next.length > 0 && !next.some((a) => a.isDefault)) {
+        next[0]!.isDefault = true;
+      }
+
+      const saved = await saveOfficeAsaasAccounts(supabaseUrl, serviceKey, auth.officeId, next, auth.callerEmail);
+      if (!saved) {
+        res.status(500).json({ message: 'Falha ao remover conta Asaas.' });
+        return;
+      }
+
+      res.status(200).json({ ok: true, removedId: accountId });
       return;
     }
 
@@ -966,7 +1559,9 @@ export default async function handler(req: ApiReq, res: ApiRes) {
         res.status(auth.status).json({ message: auth.error });
         return;
       }
-      const cfg = await resolveAsaasConfig(supabaseUrl, serviceKey, auth.officeId);
+      const accountId = getQueryParam(req, 'accountId');
+      const accounts = await loadOfficeAsaasAccounts(supabaseUrl, serviceKey, auth.officeId);
+      const cfg = resolveAsaasAccount(accounts, { accountId });
       const status = await computeStatus(cfg);
       res.status(200).json(status);
       return;
@@ -992,31 +1587,54 @@ export default async function handler(req: ApiReq, res: ApiRes) {
       const apiUrl =
         environment === 'sandbox' ? 'https://sandbox.asaas.com/api/v3' : 'https://api.asaas.com/v3';
 
-      const saveRes = await supabaseRest(supabaseUrl, serviceKey, 'integration_events', {
-        method: 'POST',
-        headers: { Prefer: 'return=minimal' },
-        body: JSON.stringify({
-          office_id: auth.officeId,
-          event_type: 'asaas_config',
-          entity_type: 'office',
-          entity_id: auth.officeId,
-          processed: true,
-          payload: {
-            apiKey,
-            apiUrl,
-            environment,
-            updatedBy: auth.callerEmail,
-            updatedAt: new Date().toISOString(),
-          },
-        }),
-      });
+      const existing = await loadOfficeAsaasAccounts(supabaseUrl, serviceKey, auth.officeId);
+      const defaultAcc = existing.find((a) => a.id === 'default' || a.isDefault);
+      const now = new Date().toISOString();
+      const updatedDefault: AsaasAccountStored = {
+        id: defaultAcc?.id || 'default',
+        label: defaultAcc?.label || 'Conta Principal (Escritório)',
+        apiKey,
+        apiUrl,
+        environment,
+        isDefault: true,
+        defaultUserId: defaultAcc?.defaultUserId || null,
+        active: true,
+        createdAt: defaultAcc?.createdAt || now,
+        updatedAt: now,
+      };
+      const merged = [
+        ...existing.filter((a) => a.id !== updatedDefault.id).map((a) => ({ ...a, isDefault: false })),
+        updatedDefault,
+      ];
 
-      if (!saveRes.ok) {
+      const [saveV2Ok, saveLegacyRes] = await Promise.all([
+        saveOfficeAsaasAccounts(supabaseUrl, serviceKey, auth.officeId, merged, auth.callerEmail),
+        supabaseRest(supabaseUrl, serviceKey, 'integration_events', {
+          method: 'POST',
+          headers: { Prefer: 'return=minimal' },
+          body: JSON.stringify({
+            office_id: auth.officeId,
+            event_type: 'asaas_config',
+            entity_type: 'office',
+            entity_id: auth.officeId,
+            processed: true,
+            payload: {
+              apiKey,
+              apiUrl,
+              environment,
+              updatedBy: auth.callerEmail,
+              updatedAt: now,
+            },
+          }),
+        }),
+      ]);
+
+      if (!saveV2Ok && !saveLegacyRes.ok) {
         res.status(500).json({ message: 'Falha ao persistir a chave do Asaas no servidor.' });
         return;
       }
 
-      const status = await computeStatus({ apiKey, apiUrl, environment });
+      const status = await computeStatus(toAsaasConfig(updatedDefault));
       res.status(200).json(status);
       return;
     }
@@ -1027,7 +1645,9 @@ export default async function handler(req: ApiReq, res: ApiRes) {
         res.status(auth.status).json({ message: auth.error });
         return;
       }
-      const cfg = await resolveAsaasConfig(supabaseUrl, serviceKey, auth.officeId);
+      const accountId = getQueryParam(req, 'accountId') || (typeof body.accountId === 'string' ? body.accountId : null);
+      const accounts = await loadOfficeAsaasAccounts(supabaseUrl, serviceKey, auth.officeId);
+      const cfg = resolveAsaasAccount(accounts, { accountId });
       if (!cfg.apiKey) {
         res.status(400).json({ message: 'Configure a chave de API do Asaas antes de consultar o extrato.' });
         return;
@@ -1098,8 +1718,10 @@ export default async function handler(req: ApiReq, res: ApiRes) {
 
       const info = accountRes.data || {};
       res.status(200).json({
+        accountId: cfg.id,
+        accountLabel: cfg.label,
         account: {
-          name: info.commercialName || info.companyName || info.name || null,
+          name: info.commercialName || info.companyName || info.name || cfg.label || null,
           cpfCnpj: info.cpfCnpj || null,
           email: info.email || null,
           status: info.status || null,
@@ -1152,175 +1774,45 @@ export default async function handler(req: ApiReq, res: ApiRes) {
         res.status(auth.status).json({ message: auth.error });
         return;
       }
-      const cfg = await resolveAsaasConfig(supabaseUrl, serviceKey, auth.officeId);
-      if (!cfg.apiKey) {
-        res.status(400).json({ message: 'Configure a chave de API do Asaas antes de sincronizar.' });
+
+      const accounts = await loadOfficeAsaasAccounts(supabaseUrl, serviceKey, auth.officeId);
+      const requestedAccId =
+        (typeof body.accountId === 'string' && body.accountId.trim()) || getQueryParam(req, 'accountId');
+      const targets =
+        requestedAccId && requestedAccId !== 'all'
+          ? accounts.filter((a) => a.id === requestedAccId)
+          : accounts.filter((a) => a.active && a.apiKey);
+
+      if (targets.length === 0) {
+        res.status(400).json({ message: 'Configure pelo menos uma chave de API do Asaas antes de sincronizar.' });
         return;
       }
 
       const actorUserId = (await resolveOfficeActorUserId(supabaseUrl, serviceKey, auth.officeId)) || auth.callerId;
-      const customerMap = new Map<string, string>();
-      let customersProcessed = 0;
-      let clientsCreated = 0;
-      let clientsMatched = 0;
+      const perAccount = [];
 
-      const limit = 100;
-      for (let page = 0; page < 5; page += 1) {
-        const offset = page * limit;
-        const resCust = await asaasFetch<{ data?: AsaasCustomerPayload[]; hasMore?: boolean }>(
-          cfg.apiUrl,
-          cfg.apiKey,
-          `/customers?limit=${limit}&offset=${offset}`,
-        );
-        if (!resCust.ok) {
-          res.status(400).json({ message: extractErrorMessage(resCust.data, 'Falha ao buscar clientes do Asaas.') });
-          return;
-        }
-        const items = resCust.data?.data || [];
-        if (items.length === 0) break;
-
-        for (const customer of items) {
-          customersProcessed += 1;
-          const up = await upsertAsaasCustomer(supabaseUrl, serviceKey, customer, auth.officeId, actorUserId);
-          if (up.clientId && customer.id) {
-            customerMap.set(String(customer.id), up.clientId);
-            if (up.created) clientsCreated += 1;
-            else clientsMatched += 1;
-          }
-        }
-
-        if (!resCust.data?.hasMore || items.length < limit) break;
+      for (const acc of targets) {
+        const result = await syncSingleAccount(supabaseUrl, serviceKey, auth.officeId, actorUserId, toAsaasConfig(acc));
+        perAccount.push(result);
       }
 
-      let paymentsProcessed = 0;
-      let paymentsCreated = 0;
-      let paymentsUpdated = 0;
-
-      for (let page = 0; page < 5; page += 1) {
-        const offset = page * limit;
-        const resPay = await asaasFetch<{ data?: AsaasPaymentPayload[]; hasMore?: boolean }>(
-          cfg.apiUrl,
-          cfg.apiKey,
-          `/payments?limit=${limit}&offset=${offset}`,
-        );
-        if (!resPay.ok) {
-          res.status(400).json({ message: extractErrorMessage(resPay.data, 'Falha ao buscar cobranças do Asaas.') });
-          return;
-        }
-        const payments = resPay.data?.data || [];
-        if (payments.length === 0) break;
-
-        for (const payment of payments) {
-          paymentsProcessed += 1;
-          let clientId = payment.customer ? customerMap.get(String(payment.customer)) ?? null : null;
-
-          if (!clientId && payment.customer) {
-            const custRes = await asaasFetch<AsaasCustomerPayload>(
-              cfg.apiUrl,
-              cfg.apiKey,
-              `/customers/${encodeURIComponent(String(payment.customer))}`,
-            ).catch(() => ({ ok: false, status: 500, data: null }));
-            if (custRes.ok && custRes.data?.id) {
-              const up = await upsertAsaasCustomer(
-                supabaseUrl,
-                serviceKey,
-                custRes.data,
-                auth.officeId,
-                actorUserId,
-              );
-              if (up.clientId) {
-                clientId = up.clientId;
-                customerMap.set(String(payment.customer), clientId);
-                customersProcessed += 1;
-                if (up.created) clientsCreated += 1;
-                else clientsMatched += 1;
-              }
-            }
-          }
-
-          const result = await upsertAsaasPayment(
-            supabaseUrl,
-            serviceKey,
-            payment,
-            clientId,
-            auth.officeId,
-            actorUserId,
-          );
-          if (result === 'created') paymentsCreated += 1;
-          else if (result === 'updated') paymentsUpdated += 1;
-        }
-
-        if (!resPay.data?.hasMore || payments.length < limit) break;
-      }
-
-      let statementImported = 0;
-      const ftRes = await asaasFetch<{
-        data?: Array<{
-          id?: string | number;
-          paymentId?: string | null;
-          value?: number;
-          balance?: number;
-          type?: string;
-          date?: string;
-          description?: string;
-        }>;
-      }>(cfg.apiUrl, cfg.apiKey, '/financialTransactions?limit=100&offset=0').catch(() => ({
-        ok: false,
-        status: 500,
-        data: null,
-      }));
-
-      for (const ft of ftRes.data?.data || []) {
-        if (!ft?.id || ft.paymentId) continue;
-        const ftTag = `[asaas_ft_id:${ft.id}]`;
-        const existingFt = await supabaseRest<Array<{ id: string }>>(
-          supabaseUrl,
-          serviceKey,
-          `finance_transactions?select=id&notes=ilike.${encodeURIComponent(`*${ftTag}*`)}&limit=1`,
-        );
-        if (Array.isArray(existingFt.data) && existingFt.data.length > 0) continue;
-
-        const rawVal = Number(ft.value || 0);
-        if (rawVal === 0) continue;
-
-        const txType = rawVal >= 0 ? 'income' : 'expense';
-        const amountCents = Math.round(Math.abs(rawVal) * 100);
-        const occurredOn = ft.date ? String(ft.date).slice(0, 10) : new Date().toISOString().slice(0, 10);
-        const description = (
-          ft.description ? String(ft.description).trim() : `Movimentação Asaas (${ft.type || 'EXTRATO'})`
-        ).slice(0, 240);
-        const notes = `${ftTag} | [asaas_type:${ft.type || 'EXTRATO'}] | Saldo após: R$ ${Number(ft.balance || 0).toFixed(2)}`;
-
-        await supabaseRest(supabaseUrl, serviceKey, 'finance_transactions', {
-          method: 'POST',
-          headers: { Prefer: 'return=minimal' },
-          body: JSON.stringify({
-            office_id: auth.officeId,
-            user_id: actorUserId,
-            client_id: null,
-            type: txType,
-            status: 'paid',
-            occurred_on: occurredOn,
-            due_date: occurredOn,
-            description,
-            amount_cents: amountCents,
-            payment_method: 'asaas',
-            notes,
-          }),
-        });
-        statementImported += 1;
+      const failedAccounts = perAccount.filter((r) => !r.ok);
+      if (failedAccounts.length === perAccount.length && failedAccounts[0]?.error) {
+        res.status(400).json({ message: failedAccounts[0].error });
+        return;
       }
 
       res.status(200).json({
         ok: true,
         syncedAt: new Date().toISOString(),
-        customersProcessed,
-        clientsCreated,
-        clientsMatched,
-        paymentsProcessed,
-        paymentsCreated,
-        paymentsUpdated,
-        statementImported,
+        customersProcessed: perAccount.reduce((s, r) => s + r.customersProcessed, 0),
+        clientsCreated: perAccount.reduce((s, r) => s + r.clientsCreated, 0),
+        clientsMatched: perAccount.reduce((s, r) => s + r.clientsMatched, 0),
+        paymentsProcessed: perAccount.reduce((s, r) => s + r.paymentsProcessed, 0),
+        paymentsCreated: perAccount.reduce((s, r) => s + r.paymentsCreated, 0),
+        paymentsUpdated: perAccount.reduce((s, r) => s + r.paymentsUpdated, 0),
+        statementImported: perAccount.reduce((s, r) => s + r.statementImported, 0),
+        perAccount,
       });
       return;
     }
@@ -1335,7 +1827,27 @@ export default async function handler(req: ApiReq, res: ApiRes) {
         res.status(auth.status).json({ message: auth.error });
         return;
       }
-      const cfg = await resolveAsaasConfig(supabaseUrl, serviceKey, auth.officeId);
+
+      const caseId = typeof body.caseId === 'string' && body.caseId.trim() ? body.caseId.trim() : null;
+      const requestedAccountId =
+        typeof body.accountId === 'string' && body.accountId.trim() ? body.accountId.trim() : null;
+
+      let responsibleUserId: string | null = null;
+      if (!requestedAccountId && caseId) {
+        const caseRes = await supabaseRest<Array<{ responsible_user_id?: string | null }>>(
+          supabaseUrl,
+          serviceKey,
+          `cases?id=eq.${encodeURIComponent(caseId)}&select=responsible_user_id&limit=1`,
+        );
+        responsibleUserId = Array.isArray(caseRes.data) ? caseRes.data[0]?.responsible_user_id || null : null;
+      }
+
+      const accounts = await loadOfficeAsaasAccounts(supabaseUrl, serviceKey, auth.officeId);
+      const cfg = resolveAsaasAccount(accounts, {
+        accountId: requestedAccountId,
+        responsibleUserId,
+      });
+
       if (!cfg.apiKey) {
         res.status(400).json({ message: 'Configure a chave de API do Asaas em Integrações antes de cobrar.' });
         return;
@@ -1344,7 +1856,6 @@ export default async function handler(req: ApiReq, res: ApiRes) {
       const description = typeof body.description === 'string' ? body.description.trim() : '';
       const amountCents = Number(body.amountCents || 0);
       const dueDate = typeof body.dueDate === 'string' ? body.dueDate.trim() : '';
-      const caseId = typeof body.caseId === 'string' && body.caseId.trim() ? body.caseId.trim() : null;
       const billingTypeRaw = String(body.billingType || 'UNDEFINED').toUpperCase() as BillingType;
       const billingType: BillingType = ['PIX', 'BOLETO', 'CREDIT_CARD', 'UNDEFINED'].includes(billingTypeRaw)
         ? billingTypeRaw
@@ -1408,12 +1919,16 @@ export default async function handler(req: ApiReq, res: ApiRes) {
       const noteParts = [
         `[asaas_id:${paymentData.id}]`,
         `[asaas_status:${paymentData.status || 'PENDING'}]`,
+        `[asaas_account:${cfg.id}]`,
+        `[asaas_account_label:${cfg.label}]`,
         paymentData.invoiceUrl ? `Fatura: ${paymentData.invoiceUrl}` : null,
         paymentData.bankSlipUrl ? `Boleto: ${paymentData.bankSlipUrl}` : null,
       ].filter(Boolean);
 
       res.status(201).json({
         ok: true,
+        accountId: cfg.id,
+        accountLabel: cfg.label,
         asaasPaymentId: String(paymentData.id),
         asaasCustomerId,
         status: String(paymentData.status || 'PENDING'),
@@ -1467,7 +1982,11 @@ export default async function handler(req: ApiReq, res: ApiRes) {
       const asaasId =
         (typeof body.asaasPaymentId === 'string' && body.asaasPaymentId.trim()) ||
         extractAsaasIdFromNotes(tx.notes);
-      const cfg = await resolveAsaasConfig(supabaseUrl, serviceKey, auth.officeId);
+      const txAccountId =
+        (typeof body.accountId === 'string' && body.accountId.trim()) ||
+        extractAsaasAccountIdFromNotes(tx.notes);
+      const accounts = await loadOfficeAsaasAccounts(supabaseUrl, serviceKey, auth.officeId);
+      const cfg = resolveAsaasAccount(accounts, { accountId: txAccountId });
 
       let asaasUpdated = false;
       let nextNotes = tx.notes || null;
@@ -1498,6 +2017,8 @@ export default async function handler(req: ApiReq, res: ApiRes) {
           const updatedParts = [
             `[asaas_id:${asaasId}]`,
             `[asaas_status:${putRes.data.status || 'PENDING'}]`,
+            `[asaas_account:${cfg.id}]`,
+            `[asaas_account_label:${cfg.label}]`,
             putRes.data.invoiceNumber ? `Nº Fatura: ${putRes.data.invoiceNumber}` : null,
             putRes.data.invoiceUrl ? `Fatura: ${putRes.data.invoiceUrl}` : null,
             putRes.data.bankSlipUrl ? `Boleto: ${putRes.data.bankSlipUrl}` : null,
@@ -1566,7 +2087,11 @@ export default async function handler(req: ApiReq, res: ApiRes) {
       const asaasId =
         (typeof body.asaasPaymentId === 'string' && body.asaasPaymentId.trim()) ||
         extractAsaasIdFromNotes(tx.notes);
-      const cfg = await resolveAsaasConfig(supabaseUrl, serviceKey, auth.officeId);
+      const txAccountId =
+        (typeof body.accountId === 'string' && body.accountId.trim()) ||
+        extractAsaasAccountIdFromNotes(tx.notes);
+      const accounts = await loadOfficeAsaasAccounts(supabaseUrl, serviceKey, auth.officeId);
+      const cfg = resolveAsaasAccount(accounts, { accountId: txAccountId });
 
       let asaasCancelled = false;
       if (asaasId && cfg.apiKey) {
@@ -1639,7 +2164,11 @@ export default async function handler(req: ApiReq, res: ApiRes) {
       const asaasId =
         (typeof body.asaasPaymentId === 'string' && body.asaasPaymentId.trim()) ||
         extractAsaasIdFromNotes(tx.notes);
-      const cfg = await resolveAsaasConfig(supabaseUrl, serviceKey, auth.officeId);
+      const txAccountId =
+        (typeof body.accountId === 'string' && body.accountId.trim()) ||
+        extractAsaasAccountIdFromNotes(tx.notes);
+      const accounts = await loadOfficeAsaasAccounts(supabaseUrl, serviceKey, auth.officeId);
+      const cfg = resolveAsaasAccount(accounts, { accountId: txAccountId });
 
       let asaasNotified = false;
       let asaasWarning: string | null = null;

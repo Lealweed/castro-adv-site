@@ -469,6 +469,7 @@ export function CaseDetailsPage() {
           officeId={row.office_id}
           caseId={row.id}
           caseTitle={title || row.title}
+          responsibleUserId={row.responsible_user_id}
           client={primaryClient}
           openModalSignal={openFeesSignal}
           onClientUpdated={() => void load()}

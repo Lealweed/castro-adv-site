@@ -17,8 +17,10 @@ import {
   cancelAsaasCharge,
   createAsaasCharge,
   extractAsaasInfo,
+  listAsaasAccounts,
   markAsaasChargePaid,
   updateAsaasCharge,
+  type AsaasAccountSummary,
 } from '@/lib/asaas';
 import {
   brlToCents,
@@ -44,6 +46,7 @@ export type FeesCaseLite = {
   id: string;
   title: string;
   process_number?: string | null;
+  responsible_user_id?: string | null;
 };
 
 type CaseFeesSectionProps = {
@@ -51,6 +54,7 @@ type CaseFeesSectionProps = {
   officeId?: string | null;
   caseId?: string | null;
   caseTitle?: string | null;
+  responsibleUserId?: string | null;
   client?: FeesClientLite | null;
   cases?: FeesCaseLite[];
   openModalSignal?: number;
@@ -102,6 +106,7 @@ export function CaseFeesSection({
   officeId = null,
   caseId = null,
   caseTitle = null,
+  responsibleUserId = null,
   client = null,
   cases = [],
   openModalSignal = 0,
@@ -124,6 +129,8 @@ export function CaseFeesSection({
   const [installments, setInstallments] = useState(1);
   const [firstDueDate, setFirstDueDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [emitAsaas, setEmitAsaas] = useState(true);
+  const [asaasAccounts, setAsaasAccounts] = useState<AsaasAccountSummary[]>([]);
+  const [selectedAsaasAccountId, setSelectedAsaasAccountId] = useState<string>('');
   const [billingType, setBillingType] = useState<'UNDEFINED' | 'PIX' | 'BOLETO' | 'CREDIT_CARD'>('UNDEFINED');
   const [manualCpfCnpj, setManualCpfCnpj] = useState('');
   const [saving, setSaving] = useState(false);
@@ -161,6 +168,33 @@ export function CaseFeesSection({
     void refresh();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, caseId, client?.id]);
+
+  useEffect(() => {
+    let alive = true;
+    listAsaasAccounts()
+      .then((accs) => {
+        if (!alive) return;
+        setAsaasAccounts(accs);
+      })
+      .catch(() => {
+        // ignore if Asaas is not configured yet
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  function pickDefaultAccountForCase(nextCaseId: string): string {
+    if (!asaasAccounts.length) return '';
+    const activeCase = cases.find((c) => c.id === nextCaseId);
+    const respId = mode === 'case' ? responsibleUserId : activeCase?.responsible_user_id || responsibleUserId;
+    if (respId) {
+      const byLawyer = asaasAccounts.find((a) => a.defaultUserId === respId);
+      if (byLawyer) return byLawyer.id;
+    }
+    const def = asaasAccounts.find((a) => a.isDefault) || asaasAccounts[0];
+    return def?.id || '';
+  }
 
   useEffect(() => {
     if (openModalSignal > 0) {
@@ -227,19 +261,23 @@ export function CaseFeesSection({
     setFormError(null);
     setProgressText(null);
     setManualCpfCnpj('');
+    let nextCase = '';
     if (mode === 'case') {
-      setSelectedCaseId(caseId || '');
+      nextCase = caseId || '';
+      setSelectedCaseId(nextCase);
       if (!description && caseTitle) {
         setDescription(`Honorários - ${caseTitle}`);
       }
     } else if (cases.length === 1) {
-      setSelectedCaseId(cases[0].id);
+      nextCase = cases[0].id;
+      setSelectedCaseId(nextCase);
       if (!description) {
         setDescription(`Honorários - ${cases[0].title}`);
       }
     } else {
       setSelectedCaseId('');
     }
+    setSelectedAsaasAccountId(pickDefaultAccountForCase(nextCase));
     setModalOpen(true);
   }
 
@@ -307,6 +345,7 @@ export function CaseFeesSection({
       const asaas = extractAsaasInfo(editingTx.notes);
       const res = await updateAsaasCharge({
         txId: editingTx.id,
+        accountId: asaas.accountId,
         asaasPaymentId: asaas.asaasId,
         dueDate: editDueDate,
         amountCents: cents,
@@ -335,6 +374,7 @@ export function CaseFeesSection({
       const asaas = extractAsaasInfo(tx.notes);
       const res = await markAsaasChargePaid({
         txId: tx.id,
+        accountId: asaas.accountId,
         asaasPaymentId: asaas.asaasId,
         amountCents: tx.amount_cents,
       });
@@ -366,6 +406,7 @@ export function CaseFeesSection({
     try {
       const res = await cancelAsaasCharge({
         txId: tx.id,
+        accountId: asaas.accountId,
         asaasPaymentId: asaas.asaasId,
       });
       setActionFeedback({
@@ -447,6 +488,7 @@ export function CaseFeesSection({
               : 'Emitindo cobrança oficial no Asaas…',
           );
           const asaasCharge = await createAsaasCharge({
+            accountId: selectedAsaasAccountId || undefined,
             clientId: effectiveClientId,
             caseId: effectiveCaseId,
             customerName: client?.name,
@@ -626,7 +668,9 @@ export function CaseFeesSection({
                       <div className="text-xs font-semibold text-white flex flex-wrap items-center gap-1.5">
                         <span className={cancelled ? 'line-through' : ''}>{tx.description || 'Honorários'}</span>
                         {asaas.isAsaas ? (
-                          <span className="badge border-sky-400/30 bg-sky-400/10 text-sky-200 text-[10px]">Asaas</span>
+                          <span className="badge border-sky-400/30 bg-sky-400/10 text-sky-200 text-[10px]">
+                            {asaas.accountLabel ? `Asaas · ${asaas.accountLabel}` : 'Asaas'}
+                          </span>
                         ) : null}
                         {mode === 'client' && tx.case_id ? (
                           <Link
@@ -783,6 +827,7 @@ export function CaseFeesSection({
                     onChange={(e) => {
                       const id = e.target.value;
                       setSelectedCaseId(id);
+                      setSelectedAsaasAccountId(pickDefaultAccountForCase(id));
                       const picked = cases.find((c) => c.id === id);
                       if (picked && (!description.trim() || description.startsWith('Honorários - '))) {
                         setDescription(`Honorários - ${picked.title}`);
@@ -868,6 +913,39 @@ export function CaseFeesSection({
 
                 {emitAsaas ? (
                   <>
+                    {asaasAccounts.length > 0 ? (
+                      <label className="block text-xs text-white/80">
+                        Conta Asaas para Recebimento
+                        <select
+                          className="input !mt-1 !py-1.5 !text-xs"
+                          value={selectedAsaasAccountId}
+                          onChange={(e) => setSelectedAsaasAccountId(e.target.value)}
+                        >
+                          {asaasAccounts.map((acc) => (
+                            <option key={acc.id} value={acc.id}>
+                              {acc.label}
+                              {acc.isDefault ? ' (Padrão)' : ''}
+                            </option>
+                          ))}
+                        </select>
+                        {(() => {
+                          const activeAcc = asaasAccounts.find((a) => a.id === selectedAsaasAccountId);
+                          const caseRespId =
+                            mode === 'case'
+                              ? responsibleUserId
+                              : cases.find((c) => c.id === selectedCaseId)?.responsible_user_id || responsibleUserId;
+                          if (activeAcc && caseRespId && activeAcc.defaultUserId === caseRespId) {
+                            return (
+                              <span className="mt-1 block text-[10px] text-emerald-300">
+                                Selecionada automaticamente conforme o advogado responsável do processo.
+                              </span>
+                            );
+                          }
+                          return null;
+                        })()}
+                      </label>
+                    ) : null}
+
                     <label className="block text-xs text-white/70">
                       Forma de Pagamento no Asaas
                       <select

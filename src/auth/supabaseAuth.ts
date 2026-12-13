@@ -28,6 +28,12 @@ export async function getSession(): Promise<Session | null> {
   return data.session;
 }
 
+export {
+  clearPasswordRecoveryPending,
+  isPasswordRecoveryPending,
+  subscribePasswordRecovery,
+} from '@/lib/supabaseClient';
+
 export function onAuthStateChange(cb: (session: Session | null) => void) {
   if (!hasSupabaseEnv || !supabase) return () => {};
   const { data } = supabase.auth.onAuthStateChange((_event, session) => cb(session));

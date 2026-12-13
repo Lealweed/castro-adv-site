@@ -1,6 +1,8 @@
 import { requireSupabase } from '@/lib/supabaseDb';
 
 export type AsaasStatus = {
+  id?: string;
+  label?: string;
   configured: boolean;
   connected: boolean;
   environment: 'production' | 'sandbox';
@@ -9,6 +11,14 @@ export type AsaasStatus = {
   accountName: string | null;
   walletBalance: number | null;
   message: string;
+};
+
+export type AsaasAccountSummary = AsaasStatus & {
+  id: string;
+  label: string;
+  isDefault: boolean;
+  defaultUserId: string | null;
+  webhookUrl: string;
 };
 
 export type AsaasSyncResult = {
@@ -21,9 +31,24 @@ export type AsaasSyncResult = {
   paymentsCreated: number;
   paymentsUpdated: number;
   statementImported?: number;
+  perAccount?: Array<{
+    ok: boolean;
+    accountId: string;
+    accountLabel: string;
+    customersProcessed: number;
+    clientsCreated: number;
+    clientsMatched: number;
+    paymentsProcessed: number;
+    paymentsCreated: number;
+    paymentsUpdated: number;
+    statementImported: number;
+    error?: string;
+  }>;
 };
 
 export type AsaasHistory = {
+  accountId?: string;
+  accountLabel?: string;
   account: {
     name: string | null;
     cpfCnpj: string | null;
@@ -67,6 +92,7 @@ export type AsaasHistory = {
 };
 
 export type CreateAsaasChargePayload = {
+  accountId?: string | null;
   clientId?: string | null;
   caseId?: string | null;
   customerName?: string;
@@ -81,6 +107,8 @@ export type CreateAsaasChargePayload = {
 
 export type CreatedAsaasCharge = {
   ok: boolean;
+  accountId?: string;
+  accountLabel?: string;
   asaasPaymentId: string;
   asaasCustomerId: string;
   status: string;
@@ -94,7 +122,12 @@ export type CreatedAsaasCharge = {
   notesTag: string;
 };
 
-async function callAsaasApi<T>(action: string, init: RequestInit = {}, fallbackError?: string): Promise<T> {
+async function callAsaasApi<T>(
+  action: string,
+  init: RequestInit = {},
+  fallbackError?: string,
+  extraQuery: Record<string, string | undefined> = {},
+): Promise<T> {
   const sb = requireSupabase();
   const { data } = await sb.auth.getSession();
   const token = data.session?.access_token;
@@ -102,7 +135,12 @@ async function callAsaasApi<T>(action: string, init: RequestInit = {}, fallbackE
     throw new Error('Sessão expirada. Faça login novamente no sistema.');
   }
 
-  const res = await fetch(`/api/asaas?action=${encodeURIComponent(action)}`, {
+  const sp = new URLSearchParams({ action });
+  for (const [k, v] of Object.entries(extraQuery)) {
+    if (v) sp.set(k, v);
+  }
+
+  const res = await fetch(`/api/asaas?${sp.toString()}`, {
     ...init,
     headers: {
       'Content-Type': 'application/json',
@@ -132,11 +170,50 @@ async function callAsaasApi<T>(action: string, init: RequestInit = {}, fallbackE
   return parsed as T;
 }
 
-export async function getAsaasStatus(): Promise<AsaasStatus> {
+export async function listAsaasAccounts(): Promise<AsaasAccountSummary[]> {
+  const res = await callAsaasApi<{ accounts: AsaasAccountSummary[] }>(
+    'accounts',
+    { method: 'GET' },
+    'Não foi possível listar as contas do Asaas.',
+  );
+  return res.accounts || [];
+}
+
+export async function saveAsaasAccount(input: {
+  id?: string;
+  label: string;
+  apiKey?: string;
+  environment?: 'production' | 'sandbox';
+  isDefault?: boolean;
+  defaultUserId?: string | null;
+}): Promise<{ ok: boolean; accountId: string; accounts: AsaasAccountSummary[] }> {
+  return callAsaasApi<{ ok: boolean; accountId: string; accounts: AsaasAccountSummary[] }>(
+    'save_account',
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    },
+    'Falha ao salvar conta do Asaas.',
+  );
+}
+
+export async function deleteAsaasAccount(id: string): Promise<{ ok: boolean; removedId: string }> {
+  return callAsaasApi<{ ok: boolean; removedId: string }>(
+    'delete_account',
+    {
+      method: 'POST',
+      body: JSON.stringify({ id }),
+    },
+    'Falha ao remover conta do Asaas.',
+  );
+}
+
+export async function getAsaasStatus(accountId?: string): Promise<AsaasStatus> {
   return callAsaasApi<AsaasStatus>(
     'status',
     { method: 'GET' },
     'Não foi possível verificar o status do Asaas no servidor.',
+    { accountId },
   );
 }
 
@@ -154,19 +231,23 @@ export async function saveAsaasConfig(
   );
 }
 
-export async function syncAsaasToCrm(): Promise<AsaasSyncResult> {
+export async function syncAsaasToCrm(accountId?: string): Promise<AsaasSyncResult> {
   return callAsaasApi<AsaasSyncResult>(
     'sync',
-    { method: 'POST' },
+    {
+      method: 'POST',
+      body: JSON.stringify(accountId ? { accountId } : {}),
+    },
     'Falha ao sincronizar dados com o Asaas. Verifique se a chave ASAAS_API_KEY está configurada.',
   );
 }
 
-export async function getAsaasHistory(): Promise<AsaasHistory> {
+export async function getAsaasHistory(accountId?: string): Promise<AsaasHistory> {
   return callAsaasApi<AsaasHistory>(
     'history',
     { method: 'GET' },
     'Falha ao carregar o histórico financeiro do Asaas.',
+    { accountId },
   );
 }
 
@@ -183,6 +264,7 @@ export async function createAsaasCharge(payload: CreateAsaasChargePayload): Prom
 
 export async function updateAsaasCharge(payload: {
   txId: string;
+  accountId?: string | null;
   asaasPaymentId?: string | null;
   dueDate: string;
   amountCents: number;
@@ -200,6 +282,7 @@ export async function updateAsaasCharge(payload: {
 
 export async function cancelAsaasCharge(payload: {
   txId: string;
+  accountId?: string | null;
   asaasPaymentId?: string | null;
 }): Promise<{ ok: boolean; txId: string; asaasCancelled: boolean }> {
   return callAsaasApi(
@@ -214,6 +297,7 @@ export async function cancelAsaasCharge(payload: {
 
 export async function markAsaasChargePaid(payload: {
   txId: string;
+  accountId?: string | null;
   asaasPaymentId?: string | null;
   paymentDate?: string;
   amountCents?: number;
@@ -233,22 +317,36 @@ export function extractAsaasInfo(notes: string | null | undefined): {
   isAsaas: boolean;
   asaasId: string | null;
   asaasStatus: string | null;
+  accountId: string | null;
+  accountLabel: string | null;
   invoiceUrl: string | null;
   boletoUrl: string | null;
 } {
   if (!notes) {
-    return { isAsaas: false, asaasId: null, asaasStatus: null, invoiceUrl: null, boletoUrl: null };
+    return {
+      isAsaas: false,
+      asaasId: null,
+      asaasStatus: null,
+      accountId: null,
+      accountLabel: null,
+      invoiceUrl: null,
+      boletoUrl: null,
+    };
   }
 
   const idMatch = notes.match(/\[asaas_id:([^\]]+)\]/i);
   const statusMatch = notes.match(/\[asaas_status:([^\]]+)\]/i);
+  const accountIdMatch = notes.match(/\[asaas_account:([^\]]+)\]/i);
+  const accountLabelMatch = notes.match(/\[asaas_account_label:([^\]]+)\]/i);
   const invoiceMatch = notes.match(/Fatura:\s*(https?:\/\/[^\s|]+)/i);
   const boletoMatch = notes.match(/Boleto:\s*(https?:\/\/[^\s|]+)/i);
 
   return {
     isAsaas: Boolean(idMatch),
-    asaasId: idMatch?.[1] || null,
-    asaasStatus: statusMatch?.[1] || null,
+    asaasId: idMatch?.[1]?.trim() || null,
+    asaasStatus: statusMatch?.[1]?.trim() || null,
+    accountId: accountIdMatch?.[1]?.trim() || null,
+    accountLabel: accountLabelMatch?.[1]?.trim() || null,
     invoiceUrl: invoiceMatch?.[1] || null,
     boletoUrl: boletoMatch?.[1] || null,
   };

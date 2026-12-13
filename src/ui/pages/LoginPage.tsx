@@ -3,7 +3,12 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { ArrowRight, Eye, EyeOff, KeyRound, Lock, Mail } from 'lucide-react';
 
 import { useAuth } from '@/auth/authStore';
-import { signInWithPassword } from '@/auth/supabaseAuth';
+import {
+  clearPasswordRecoveryPending,
+  isPasswordRecoveryPending,
+  signInWithPassword,
+  subscribePasswordRecovery,
+} from '@/auth/supabaseAuth';
 import { env } from '@/env';
 import { setRole, setTokens } from '@/lib/apiClient';
 
@@ -26,35 +31,32 @@ export function LoginPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   
-  const [isRecoveryMode, setIsRecoveryMode] = useState(false);
+  const [isRecoveryMode, setIsRecoveryMode] = useState(() => isPasswordRecoveryPending());
 
   useEffect(() => {
-    // Check if URL has hash fragment with access_token (successful recovery)
-    // or if the Supabase event fires.
-    const checkRecovery = async () => {
-      if (typeof window !== 'undefined' && window.location.hash.includes('type=recovery')) {
-        setIsRecoveryMode(true);
-      }
-      
-      try {
-        const { onAuthStateChange } = await import('@/auth/supabaseAuth');
-        onAuthStateChange(() => {
-          // You could also check event types here if exported, 
-          // but we rely on the URL hash mostly.
-        });
-      } catch (e) {
-        // ignore
-      }
-    };
-    checkRecovery();
+    if (isPasswordRecoveryPending()) {
+      setIsRecoveryMode(true);
+    }
+    const unsub = subscribePasswordRecovery(() => {
+      setIsRecoveryMode(true);
+    });
+    return unsub;
   }, [loc]);
 
   async function loginWithBackend(emailValue: string, passwordValue: string) {
-    const res = await fetch(`${env.apiBaseUrl}/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: emailValue, password: passwordValue }),
-    });
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 4000);
+    let res: Response;
+    try {
+      res = await fetch(`${env.apiBaseUrl}/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: emailValue, password: passwordValue }),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timeoutId);
+    }
 
     const json = (await res.json().catch(() => null)) as LoginResponse | { message?: string } | null;
 
@@ -81,16 +83,24 @@ export function LoginPage() {
 
   async function onUpdatePassword(e: React.FormEvent) {
     e.preventDefault();
+    if (password.trim().length < 6) {
+      setError('A nova senha deve ter no mínimo 6 caracteres.');
+      return;
+    }
     setLoading(true);
     setError(null);
     try {
       const { supabase } = await import('@/lib/supabaseClient');
       if (!supabase) throw new Error('Supabase Client not found');
-      
-      const { error: updateErr } = await supabase.auth.updateUser({ password });
+
+      const { error: updateErr } = await supabase.auth.updateUser({ password: password.trim() });
       if (updateErr) throw updateErr;
-      
-      alert('Senha atualizada com sucesso! Você já pode entrar.');
+
+      clearPasswordRecoveryPending();
+      if (typeof window !== 'undefined' && window.history?.replaceState) {
+        window.history.replaceState(null, '', '/app/login');
+      }
+      alert('Senha atualizada com sucesso! Você já pode acessar o sistema.');
       setIsRecoveryMode(false);
       setPassword('');
       nav('/app');
@@ -107,43 +117,38 @@ export function LoginPage() {
     setError(null);
 
     try {
-      // Prefer backend JWT auth when API is configured.
-      if (env.apiBaseUrl) {
-        try {
-          await loginWithBackend(email, password);
-
-          // Keep Supabase session in sync for role-based guards/pages that still depend on it.
-          if (env.supabaseUrl && env.supabaseAnonKey) {
-            await signInWithPassword(email, password).catch(() => ({ error: null } as any));
-          }
-
+      // Login rápido direto no Supabase Auth (evita esperar timeout do backend legado)
+      if (env.supabaseUrl && env.supabaseAnonKey) {
+        const { error: sbError } = await signInWithPassword(email, password);
+        if (!sbError) {
+          clearPasswordRecoveryPending();
           nav('/app');
           return;
-        } catch (backendErr: any) {
-          // Se der erro de credenciais no backend novo, vamos tentar no Supabase antigo antes de falhar
-          if (env.supabaseUrl && env.supabaseAnonKey) {
-            const { error: sbError } = await signInWithPassword(email, password);
-            if (sbError) {
-              // Falhou nos dois
-              throw new Error('Falha no login. Verifique seu e-mail e senha.');
-            }
-            // Funcionou no Supabase, prossegue
+        }
+
+        // Fallback ao backend JWT caso usuário exista apenas no backend legado
+        if (env.apiBaseUrl) {
+          try {
+            await loginWithBackend(email, password);
+            clearPasswordRecoveryPending();
             nav('/app');
             return;
+          } catch {
+            throw new Error('Falha no login. Verifique seu e-mail e senha.');
           }
-          throw backendErr;
         }
+
+        throw new Error(sbError.message || 'Falha no login. Verifique seu e-mail e senha.');
       }
 
-      // Fallback: Supabase auth (legacy path).
-      if (!env.supabaseUrl || !env.supabaseAnonKey) {
-        throw new Error('API indisponível e Supabase não configurado.');
+      if (env.apiBaseUrl) {
+        await loginWithBackend(email, password);
+        clearPasswordRecoveryPending();
+        nav('/app');
+        return;
       }
 
-      const { error } = await signInWithPassword(email, password);
-      if (error) throw new Error(error.message || 'Falha no login.');
-
-      nav('/app');
+      throw new Error('API indisponível e Supabase não configurado.');
     } catch (err: any) {
       setError(err?.message || 'Falha no login.');
     } finally {
