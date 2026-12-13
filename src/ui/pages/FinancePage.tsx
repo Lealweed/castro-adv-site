@@ -1,6 +1,6 @@
 import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { RefreshCw, ExternalLink, CheckCircle2, History, Landmark, Wallet } from 'lucide-react';
+import { RefreshCw, ExternalLink, CheckCircle2, FileText, History, Landmark, Wallet } from 'lucide-react';
 
 import { Card } from '@/ui/widgets/Card';
 import { getMyOfficeRole } from '@/lib/roles';
@@ -24,6 +24,7 @@ import {
   type FinanceCategory,
   type FinanceTx,
 } from '@/lib/finance';
+import { generatePaymentReceiptPdf } from '@/lib/receiptGenerator';
 
 
 function todayStr() {
@@ -843,7 +844,34 @@ export function FinancePage() {
                       <div className="mt-1 text-xs text-white/50">Obs: {r.notes}</div>
                     ) : null}
                   </div>
-                  <div className="text-sm font-semibold text-white">{centsToBRL(r.amount_cents)}</div>
+                  <div className="flex flex-col items-end gap-1.5">
+                    <div className="text-sm font-semibold text-white">{centsToBRL(r.amount_cents)}</div>
+                    {r.status === 'paid' && r.type === 'income' ? (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          generatePaymentReceiptPdf({
+                            txId: r.id,
+                            payerName: r.client_name || 'Cliente',
+                            description: r.description || 'Honorários advocatícios',
+                            caseTitle: r.case_title || null,
+                            amountCents: r.amount_cents,
+                            paidDate: r.occurred_on,
+                            dueDate: r.due_date,
+                            paymentMethod: r.payment_method,
+                            accountLabel: asaas.accountLabel,
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/30 bg-emerald-400/10 px-2 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-400/20"
+                        title="Gerar Recibo Timbrado em PDF"
+                      >
+                        <FileText className="h-3 w-3" />
+                        Recibo PDF
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
               </Link>
               );

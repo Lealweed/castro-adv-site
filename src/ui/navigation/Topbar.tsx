@@ -32,6 +32,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 
 import { useAuth } from '@/auth/authStore';
+import { requireSupabase } from '@/lib/supabaseDb';
 import { getStoredTheme, setTheme, type AppTheme } from '@/lib/theme';
 import { NotificationsBell } from '@/ui/components/NotificationsBell';
 import { cn } from '@/ui/utils/cn';
@@ -95,6 +96,9 @@ export function Topbar({ sidebarCollapsed = false, onToggleSidebar }: TopbarProp
   const [menuOpen, setMenuOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [query, setQuery] = useState('');
+  const [searchClients, setSearchClients] = useState<Array<{ id: string; name: string; cpf?: string | null; whatsapp?: string | null }>>([]);
+  const [searchCases, setSearchCases] = useState<Array<{ id: string; title: string; process_number?: string | null; status?: string | null }>>([]);
+  const [searchingGlobal, setSearchingGlobal] = useState(false);
 
   const currentRoute = useMemo(() => resolveCurrentRoute(location.pathname), [location.pathname]);
   const CurrentIcon = currentRoute.icon;
@@ -132,6 +136,58 @@ export function Topbar({ sidebarCollapsed = false, onToggleSidebar }: TopbarProp
       document.removeEventListener('mousedown', onPointerDown);
     };
   }, []);
+
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!paletteOpen || trimmed.length < 2 || !auth.isAuthenticated) {
+      setSearchClients([]);
+      setSearchCases([]);
+      setSearchingGlobal(false);
+      return;
+    }
+
+    const safeQ = trimmed.replace(/[(),]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (safeQ.length < 2) {
+      setSearchClients([]);
+      setSearchCases([]);
+      return;
+    }
+
+    let cancelled = false;
+    setSearchingGlobal(true);
+    const timer = setTimeout(async () => {
+      try {
+        const sb = requireSupabase();
+        const [clRes, csRes] = await Promise.all([
+          sb
+            .from('clients')
+            .select('id,name,cpf,whatsapp')
+            .or(`name.ilike.%${safeQ}%,cpf.ilike.%${safeQ}%,whatsapp.ilike.%${safeQ}%`)
+            .limit(5),
+          sb
+            .from('cases')
+            .select('id,title,process_number,status')
+            .or(`title.ilike.%${safeQ}%,process_number.ilike.%${safeQ}%`)
+            .limit(5),
+        ]);
+        if (cancelled) return;
+        setSearchClients((clRes.data || []) as any[]);
+        setSearchCases((csRes.data || []) as any[]);
+      } catch {
+        if (!cancelled) {
+          setSearchClients([]);
+          setSearchCases([]);
+        }
+      } finally {
+        if (!cancelled) setSearchingGlobal(false);
+      }
+    }, 250);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [paletteOpen, query, auth.isAuthenticated]);
 
   function onToggleTheme() {
     const next: AppTheme = theme === 'dark' ? 'light' : 'dark';
@@ -204,14 +260,20 @@ export function Topbar({ sidebarCollapsed = false, onToggleSidebar }: TopbarProp
                     setPaletteOpen(true);
                   }}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && filteredRoutes[0]) {
-                      e.preventDefault();
-                      handleNavigate(filteredRoutes[0].to);
+                    if (e.key === 'Enter') {
+                      const firstTarget =
+                        (searchClients[0] ? `/app/clientes/${searchClients[0].id}` : null) ||
+                        (searchCases[0] ? `/app/casos/${searchCases[0].id}` : null) ||
+                        filteredRoutes[0]?.to;
+                      if (firstTarget) {
+                        e.preventDefault();
+                        handleNavigate(firstTarget);
+                      }
                     }
                   }}
-                  className="w-44 bg-transparent text-xs text-white outline-none placeholder:text-white/45 lg:w-60"
-                  placeholder="Ir para tela ou módulo..."
-                  aria-label="Navegação rápida"
+                  className="w-44 bg-transparent text-xs text-white outline-none placeholder:text-white/45 lg:w-64"
+                  placeholder="Buscar cliente, CNJ ou módulo..."
+                  aria-label="Busca global e navegação rápida"
                 />
                 <kbd className="hidden items-center gap-0.5 rounded-md border border-white/[0.1] bg-white/[0.05] px-1.5 py-0.5 font-mono text-[10px] text-white/50 lg:inline-flex">
                   <Command className="h-2.5 w-2.5" />K
@@ -219,33 +281,87 @@ export function Topbar({ sidebarCollapsed = false, onToggleSidebar }: TopbarProp
               </div>
 
               {paletteOpen ? (
-                <div className="absolute right-0 top-11 z-40 w-80 overflow-hidden rounded-2xl border border-white/[0.1] bg-slate-950/95 p-1.5 shadow-[0_24px_64px_rgba(0,0,0,0.65)] backdrop-blur-xl">
-                  <div className="px-2.5 py-1.5 font-mono text-[10px] font-semibold uppercase tracking-[0.18em] text-white/40">
-                    Acesso rápido aos módulos
-                  </div>
-                  <div className="max-h-72 overflow-y-auto space-y-0.5">
-                    {filteredRoutes.length === 0 ? (
-                      <div className="px-3 py-4 text-center text-xs text-white/50">
-                        Nenhum módulo encontrado para &ldquo;{query}&rdquo;.
+                <div className="absolute right-0 top-11 z-40 w-96 max-w-[92vw] overflow-hidden rounded-2xl border border-white/[0.1] bg-slate-950/95 p-1.5 shadow-[0_24px_64px_rgba(0,0,0,0.65)] backdrop-blur-xl">
+                  <div className="max-h-96 overflow-y-auto space-y-1">
+                    {searchingGlobal ? (
+                      <div className="px-3 py-2 text-[11px] text-sky-300/80">Buscando clientes e processos…</div>
+                    ) : null}
+
+                    {searchClients.length > 0 ? (
+                      <div>
+                        <div className="px-2.5 py-1 font-mono text-[10px] font-semibold uppercase tracking-[0.18em] text-amber-300/80">
+                          Clientes
+                        </div>
+                        {searchClients.map((c) => (
+                          <button
+                            key={c.id}
+                            type="button"
+                            onClick={() => handleNavigate(`/app/clientes/${c.id}`)}
+                            className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs transition-colors hover:bg-sky-400/10 hover:text-white"
+                          >
+                            <span className="flex items-center gap-2.5 min-w-0 text-white/90">
+                              <UsersRound className="h-4 w-4 text-amber-300 shrink-0" strokeWidth={1.75} />
+                              <span className="font-medium truncate">{c.name}</span>
+                            </span>
+                            <span className="font-mono text-[10px] text-white/45 shrink-0">
+                              {c.cpf || c.whatsapp || 'Ficha'}
+                            </span>
+                          </button>
+                        ))}
                       </div>
-                    ) : (
-                      filteredRoutes.map((route) => (
-                        <button
-                          key={route.to}
-                          type="button"
-                          onClick={() => handleNavigate(route.to)}
-                          className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs transition-colors hover:bg-sky-400/10 hover:text-white"
-                        >
-                          <span className="flex items-center gap-2.5 text-white/85">
-                            <route.icon className="h-4 w-4 text-sky-300" strokeWidth={1.75} />
-                            <span className="font-medium">{route.label}</span>
-                          </span>
-                          <span className="font-mono text-[10px] uppercase text-white/40">
-                            {route.section}
-                          </span>
-                        </button>
-                      ))
-                    )}
+                    ) : null}
+
+                    {searchCases.length > 0 ? (
+                      <div>
+                        <div className="px-2.5 py-1 font-mono text-[10px] font-semibold uppercase tracking-[0.18em] text-sky-300/80">
+                          Processos
+                        </div>
+                        {searchCases.map((cs) => (
+                          <button
+                            key={cs.id}
+                            type="button"
+                            onClick={() => handleNavigate(`/app/casos/${cs.id}`)}
+                            className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs transition-colors hover:bg-sky-400/10 hover:text-white"
+                          >
+                            <span className="flex items-center gap-2.5 min-w-0 text-white/90">
+                              <Scale className="h-4 w-4 text-sky-300 shrink-0" strokeWidth={1.75} />
+                              <span className="font-medium truncate">{cs.title}</span>
+                            </span>
+                            <span className="font-mono text-[10px] text-white/45 shrink-0 truncate max-w-[130px]">
+                              {cs.process_number || cs.status || 'Caso'}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+
+                    <div>
+                      <div className="px-2.5 py-1 font-mono text-[10px] font-semibold uppercase tracking-[0.18em] text-white/40">
+                        Módulos
+                      </div>
+                      {filteredRoutes.length === 0 && searchClients.length === 0 && searchCases.length === 0 && !searchingGlobal ? (
+                        <div className="px-3 py-4 text-center text-xs text-white/50">
+                          Nenhum resultado encontrado para &ldquo;{query}&rdquo;.
+                        </div>
+                      ) : (
+                        filteredRoutes.map((route) => (
+                          <button
+                            key={route.to}
+                            type="button"
+                            onClick={() => handleNavigate(route.to)}
+                            className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs transition-colors hover:bg-sky-400/10 hover:text-white"
+                          >
+                            <span className="flex items-center gap-2.5 text-white/85">
+                              <route.icon className="h-4 w-4 text-sky-300" strokeWidth={1.75} />
+                              <span className="font-medium">{route.label}</span>
+                            </span>
+                            <span className="font-mono text-[10px] uppercase text-white/40">
+                              {route.section}
+                            </span>
+                          </button>
+                        ))
+                      )}
+                    </div>
                   </div>
                 </div>
               ) : null}

@@ -46,6 +46,7 @@ import { ClientAvatar } from '@/ui/widgets/ClientAvatar';
 import type { DocumentRow } from '@/lib/documents';
 import { centsToBRL, type FinanceTx } from '@/lib/finance';
 import { extractAsaasInfo } from '@/lib/asaas';
+import { generatePaymentReceiptPdf } from '@/lib/receiptGenerator';
 import { hasSupabaseEnv, supabase } from '@/lib/supabaseClient';
  
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
@@ -58,6 +59,71 @@ function formatDateOnlyBR(dateStr: string | null | undefined): string {
     return `${parts[2]}/${parts[1]}/${parts[0]}`;
   }
   return new Date(dateStr).toLocaleDateString('pt-BR');
+}
+
+function readPortalStorage(key: string): string | null {
+  if (typeof window === 'undefined') return null;
+  return window.localStorage.getItem(key) || window.sessionStorage.getItem(key);
+}
+
+function writePortalStorage(key: string, value: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(key, value);
+    window.sessionStorage.setItem(key, value);
+  } catch {
+    // ignore storage quota
+  }
+}
+
+function removePortalStorage(key: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(key);
+    window.sessionStorage.removeItem(key);
+  } catch {
+    // ignore
+  }
+}
+
+function getPortalCaseStatusLabel(status: string | null | undefined): string {
+  const s = String(status || '').toLowerCase();
+  if (s === 'peticao_inicial') return 'Petição Inicial';
+  if (s === 'citacao_defesa') return 'Citação e Defesa';
+  if (s === 'instrucao_provas') return 'Instrução e Provas';
+  if (s === 'julgamento_sentenca') return 'Sentença';
+  if (s === 'recurso') return 'Recurso';
+  if (s === 'execucao_recebimento' || s === 'closed' || s === 'concluido') return 'Execução / Recebimento';
+  if (s === 'arquivado') return 'Arquivado';
+  if (s === 'on_hold' || s === 'suspenso') return 'Suspenso / Aguardando';
+  return status || 'Em andamento';
+}
+
+function downloadMeetingIcs(meeting: PortalMeeting) {
+  const start = new Date(meeting.starts_at);
+  if (Number.isNaN(start.getTime())) return;
+  const end = new Date(start.getTime() + 60 * 60 * 1000);
+  const toUtc = (d: Date) => d.toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
+  const ics = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//Castro & Oliveira Advocacia//Portal do Cliente//PT-BR',
+    'BEGIN:VEVENT',
+    `UID:${meeting.id}@castrodeoliveiraadv.org`,
+    `DTSTAMP:${toUtc(new Date())}`,
+    `DTSTART:${toUtc(start)}`,
+    `DTEND:${toUtc(end)}`,
+    `SUMMARY:${(meeting.title || 'Atendimento Castro & Oliveira').replace(/\r?\n/g, ' ')}`,
+    'END:VEVENT',
+    'END:VCALENDAR',
+  ].join('\r\n');
+  const blob = new Blob([ics], { type: 'text/calendar;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `consulta_castro_oliveira.ics`;
+  a.click();
+  URL.revokeObjectURL(url);
 }
  
 type PortalState = 'login' | 'authenticated';
@@ -85,20 +151,18 @@ export function ClientPortalPage() {
     return `${digits.slice(0, 3)}.${digits.slice(3, 6)}.${digits.slice(6, 9)}-${digits.slice(9)}`;
   }
 
-  // Estados principais
+  // Estados principais (persiste no localStorage para funcionar como app/PWA no celular)
   const [state, setState] = useState<PortalState>(() => {
-    if (typeof window !== 'undefined' && sessionStorage.getItem('clientPortalSessionToken')) {
+    if (readPortalStorage('clientPortalSessionToken')) {
       return 'authenticated';
     }
     return 'login';
   });
   const [portalSessionToken, setPortalSessionToken] = useState<string | null>(() => {
-    if (typeof window === 'undefined') return null;
-    return sessionStorage.getItem('clientPortalSessionToken');
+    return readPortalStorage('clientPortalSessionToken');
   });
   const [client, setClient] = useState<PortalClient | null>(() => {
-    if (typeof window === 'undefined') return null;
-    const storedClient = sessionStorage.getItem('clientPortalClient');
+    const storedClient = readPortalStorage('clientPortalClient');
     if (!storedClient) return null;
     try {
       return JSON.parse(storedClient) as PortalClient;
@@ -106,11 +170,21 @@ export function ClientPortalPage() {
       return null;
     }
   });
-  const [cpfInput, setCpfInput] = useState('');
+  const [cpfInput, setCpfInput] = useState(() => {
+    if (typeof window === 'undefined') return '';
+    const sp = new URLSearchParams(window.location.search);
+    const paramCpf = (sp.get('cpf') || '').replace(/\D/g, '').slice(0, 11);
+    if (!paramCpf) return '';
+    if (paramCpf.length <= 3) return paramCpf;
+    if (paramCpf.length <= 6) return `${paramCpf.slice(0, 3)}.${paramCpf.slice(3)}`;
+    if (paramCpf.length <= 9) return `${paramCpf.slice(0, 3)}.${paramCpf.slice(3, 6)}.${paramCpf.slice(6)}`;
+    return `${paramCpf.slice(0, 3)}.${paramCpf.slice(3, 6)}.${paramCpf.slice(6, 9)}-${paramCpf.slice(9)}`;
+  });
   const [pinInput, setPinInput] = useState('');
   const [showPin, setShowPin] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [previewDoc, setPreviewDoc] = useState<{ title: string; url: string; isPdf: boolean; isImage: boolean } | null>(null);
 
   const [tab, setTab] = useState<TabKey>('home');
 
@@ -203,7 +277,7 @@ export function ClientPortalPage() {
       };
       
       setClient(updatedClient);
-      sessionStorage.setItem('clientPortalClient', JSON.stringify(updatedClient));
+      writePortalStorage('clientPortalClient', JSON.stringify(updatedClient));
       setSuccessMsg('Foto de perfil atualizada com sucesso!');
     } catch (err: unknown) {
       setErrorMsg(getErrorMessage(err, 'Falha ao atualizar foto de perfil.'));
@@ -687,15 +761,15 @@ export function ClientPortalPage() {
   // Mantém sessão autenticada
   useEffect(() => {
     if (state === 'authenticated' && portalSessionToken) {
-      sessionStorage.setItem('clientPortalSessionToken', portalSessionToken);
+      writePortalStorage('clientPortalSessionToken', portalSessionToken);
       if (client) {
-        sessionStorage.setItem('clientPortalClient', JSON.stringify(client));
+        writePortalStorage('clientPortalClient', JSON.stringify(client));
       }
     }
     if (state === 'login') {
-      sessionStorage.removeItem('clientPortalId');
-      sessionStorage.removeItem('clientPortalSessionToken');
-      sessionStorage.removeItem('clientPortalClient');
+      removePortalStorage('clientPortalId');
+      removePortalStorage('clientPortalSessionToken');
+      removePortalStorage('clientPortalClient');
     }
   }, [state, portalSessionToken, client]);
 
@@ -710,11 +784,10 @@ export function ClientPortalPage() {
   /* ── Layout ── */
 
   function handlePortalExit() {
-    if (typeof window !== 'undefined') {
-      sessionStorage.removeItem('clientPortalId');
-      sessionStorage.removeItem('clientPortalSessionToken');
-      sessionStorage.removeItem('clientPortalClient');
-    }
+    removePortalStorage('clientPortalId');
+    removePortalStorage('clientPortalSessionToken');
+    removePortalStorage('clientPortalClient');
+    removePortalStorage('clientPortalCpf');
     setPortalSessionToken(null);
     setClient(null);
     setClientNotes(null);
@@ -738,6 +811,25 @@ export function ClientPortalPage() {
       const { data, error } = await supabase.storage.from('documents').createSignedUrl(filePath, 60 * 10);
       if (error) throw new Error(error.message);
       window.open(data.signedUrl, '_blank', 'noopener,noreferrer');
+    } catch (err: any) {
+      alert(err.message);
+    }
+  }
+
+  async function handlePreviewFile(title: string, filePath: string, mimeType?: string | null) {
+    if (!supabase) return;
+    try {
+      const { data, error } = await supabase.storage.from('documents').createSignedUrl(filePath, 60 * 10);
+      if (error) throw new Error(error.message);
+      const lowerPath = filePath.toLowerCase();
+      const lowerMime = String(mimeType || '').toLowerCase();
+      const isPdf = lowerMime.includes('pdf') || lowerPath.endsWith('.pdf');
+      const isImage = lowerMime.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(lowerPath);
+      if (!isPdf && !isImage) {
+        window.open(data.signedUrl, '_blank', 'noopener,noreferrer');
+        return;
+      }
+      setPreviewDoc({ title, url: data.signedUrl, isPdf, isImage });
     } catch (err: any) {
       alert(err.message);
     }
@@ -784,9 +876,7 @@ export function ClientPortalPage() {
               if (!pinInput.trim()) throw new Error('Informe sua senha numérica (PIN).');
               
               const portalLogin = await loginClientPortal(cpfLimpo, pinInput.trim());
-              if (typeof window !== 'undefined') {
-                sessionStorage.setItem('clientPortalCpf', cpfLimpo);
-              }
+              writePortalStorage('clientPortalCpf', cpfLimpo);
               setPortalSessionToken(portalLogin.sessionToken);
               setClient(portalLogin.client);
               setClientNotes(cleanPortalNotice(portalLogin.client.notes));
@@ -934,9 +1024,19 @@ export function ClientPortalPage() {
               <div className="rounded-xl border border-white/10 bg-white/5 p-4">
                 <div className="font-semibold text-white mb-2 flex items-center gap-1.5"><Calendar className="w-4 h-4 text-sky-400" /> Próxima Consulta / Reunião</div>
                 {nextMeeting ? (
-                  <div className="text-sm text-white/80 bg-black/25 border border-white/5 rounded-xl p-3">
-                    <span className="font-semibold text-white block text-sm">{nextMeeting.title}</span>
-                    <span className="text-xs text-white/50 block mt-1">{new Date(nextMeeting.starts_at).toLocaleString('pt-BR')}</span>
+                  <div className="flex flex-wrap items-center justify-between gap-3 text-sm text-white/80 bg-black/25 border border-white/5 rounded-xl p-3">
+                    <div>
+                      <span className="font-semibold text-white block text-sm">{nextMeeting.title}</span>
+                      <span className="text-xs text-white/50 block mt-1">{new Date(nextMeeting.starts_at).toLocaleString('pt-BR')}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => downloadMeetingIcs(nextMeeting)}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-sky-400/30 bg-sky-400/10 px-3 py-1.5 text-xs font-semibold text-sky-200 hover:bg-sky-400/20"
+                    >
+                      <Calendar className="h-3.5 w-3.5" />
+                      Adicionar à Agenda (.ics)
+                    </button>
                   </div>
                 ) : (
                   <div className="text-sm text-white/40 text-center py-4">Nenhuma consulta ou reunião agendada.</div>
@@ -978,9 +1078,14 @@ export function ClientPortalPage() {
                   <div className="space-y-6">
                     <div className="rounded-2xl border border-white/10 bg-white/5 p-5 relative overflow-hidden">
                       <div className="absolute top-0 right-0 h-32 w-32 bg-amber-400/5 rounded-full blur-3xl pointer-events-none" />
-                      <span className="text-[10px] font-bold uppercase tracking-widest text-amber-300 bg-amber-400/10 px-2.5 py-1 rounded">
-                        {selectedPortalCase.area || 'Geral'}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[10px] font-bold uppercase tracking-widest text-amber-300 bg-amber-400/10 px-2.5 py-1 rounded">
+                          {selectedPortalCase.area || 'Geral'}
+                        </span>
+                        <span className="text-[10px] font-semibold uppercase tracking-wider text-sky-200 bg-sky-500/15 border border-sky-400/25 px-2.5 py-1 rounded">
+                          {getPortalCaseStatusLabel(selectedPortalCase.status)}
+                        </span>
+                      </div>
                       <h2 className="text-xl font-bold text-white mt-3 font-[Space_Grotesk]">
                         {selectedPortalCase.title}
                       </h2>
@@ -1062,15 +1167,10 @@ export function ClientPortalPage() {
                             if (status === 'EXECUCAO_RECEBIMENTO') return 6;
                             if (status === 'ARQUIVADO') return 7;
 
-                            // Fallback para status legados ou livres
+                            // Fallback para status legados ou livres sem adivinhar por data
                             if (status === 'CLOSED' || status === 'CONCLUIDO') return 6;
                             if (status === 'ON_HOLD' || status === 'SUSPENSO') return 4;
-
-                            const caseDate = new Date(selectedPortalCase.created_at).getTime();
-                            const diffDays = (Date.now() - caseDate) / (1000 * 60 * 60 * 24);
-                            if (diffDays < 15) return 1;
-                            if (diffDays < 45) return 2;
-                            return 3;
+                            return 1;
                           })();
 
                           const isCompleted = item.step < activeStep;
@@ -1284,46 +1384,144 @@ export function ClientPortalPage() {
                 </div>
               )}
 
-              {/* General / Other Documents Area */}
-              <div className="space-y-4 pt-4 border-t border-white/5">
-                <div className="font-semibold text-white text-xs uppercase tracking-wider block text-white/60">Outros Arquivos Enviados</div>
-                
-                {/* Fallback Upload Box */}
-                <label className={`relative flex cursor-pointer flex-col items-center gap-2 rounded-2xl border border-dashed p-6 text-center transition-all ${uploading && !uploadingItemId ? 'border-amber-400/40 bg-amber-400/5' : 'border-white/15 bg-white/5 hover:border-amber-300/40 hover:bg-white/10'}`}>
-                  <Upload className={`size-6 ${uploading && !uploadingItemId ? 'animate-bounce text-amber-400' : 'text-white/40'}`} />
-                  <span className="text-xs font-semibold text-white">{uploading && !uploadingItemId ? 'Enviando...' : 'Enviar outro documento avulso'}</span>
-                  <input type="file" accept="image/*,.pdf" multiple className="absolute inset-0 cursor-pointer opacity-0" onChange={handleGeneralFiles} disabled={uploading} />
-                </label>
+              {/* General / Office Documents + Uploaded Files */}
+              <div className="space-y-5 pt-4 border-t border-white/5">
+                {(() => {
+                  const officePublicDocs = documents.filter((d) => d.is_public);
+                  const clientOwnDocs = documents.filter((d) => !d.is_public);
+                  return (
+                    <>
+                      <div className="space-y-2">
+                        <div className="font-semibold text-white text-xs uppercase tracking-wider text-sky-300">
+                          Documentos do Escritório ({officePublicDocs.length})
+                        </div>
+                        <div className="rounded-xl border border-white/10 bg-white/5 p-4">
+                          {docsLoading ? (
+                            <div className="text-white/40 text-xs text-center py-2">Carregando...</div>
+                          ) : officePublicDocs.length > 0 ? (
+                            <ul className="space-y-2">
+                              {officePublicDocs.map((doc) => (
+                                <li key={doc.id} className="flex items-center justify-between gap-2 text-xs text-white/80 border-b border-white/5 pb-2 last:border-b-0 last:pb-0">
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <FileText className="size-4 shrink-0 text-sky-300" />
+                                    <span className="truncate font-medium">{doc.title}</span>
+                                  </div>
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => void handlePreviewFile(doc.title, doc.file_path, doc.mime_type)}
+                                      className="text-sky-300 hover:underline font-semibold"
+                                    >
+                                      Visualizar
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleDownloadFile(doc.file_path)}
+                                      className="text-amber-400 hover:underline"
+                                    >
+                                      Baixar
+                                    </button>
+                                  </div>
+                                </li>
+                              ))}
+                            </ul>
+                          ) : (
+                            <div className="text-white/40 text-xs text-center py-2">Nenhum documento compartilhado pelo escritório ainda.</div>
+                          )}
+                        </div>
+                      </div>
 
-                <div className="rounded-xl border border-white/10 bg-white/5 p-4">
-                  {docsLoading ? (
-                    <div className="text-white/40 text-xs text-center py-2">Carregando...</div>
-                  ) : documents.length > 0 ? (
-                    <ul className="space-y-2">
-                      {documents.map((doc) => (
-                        <li key={doc.id} className="flex items-center justify-between text-xs text-white/80 border-b border-white/5 pb-2 last:border-b-0 last:pb-0">
-                          <div className="flex items-center gap-2 min-w-0">
-                            <FileText className="size-4 shrink-0 text-amber-300" />
-                            <span className="truncate font-medium">{doc.title}</span>
-                            {doc.status === 'under_analysis' && <span className="text-[9px] text-blue-400 bg-blue-500/10 border border-blue-500/20 rounded px-1">Análise</span>}
-                            {doc.status === 'approved' && <span className="text-[9px] text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 rounded px-1">Ok</span>}
-                            {doc.status === 'rejected' && <span className="text-[9px] text-red-400 bg-red-500/10 border border-red-500/20 rounded px-1">Corrigir</span>}
-                          </div>
-                          <button onClick={() => handleDownloadFile(doc.file_path)} className="text-amber-400 hover:underline shrink-0 ml-3">Baixar</button>
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <div className="text-white/40 text-xs text-center py-2">Nenhum outro arquivo avulso enviado.</div>
-                  )}
-                </div>
+                      <div className="space-y-3">
+                        <div className="font-semibold text-white text-xs uppercase tracking-wider text-white/60">
+                          Outros Arquivos Enviados por Você ({clientOwnDocs.length})
+                        </div>
+
+                        <label className={`relative flex cursor-pointer flex-col items-center gap-2 rounded-2xl border border-dashed p-6 text-center transition-all ${uploading && !uploadingItemId ? 'border-amber-400/40 bg-amber-400/5' : 'border-white/15 bg-white/5 hover:border-amber-300/40 hover:bg-white/10'}`}>
+                          <Upload className={`size-6 ${uploading && !uploadingItemId ? 'animate-bounce text-amber-400' : 'text-white/40'}`} />
+                          <span className="text-xs font-semibold text-white">{uploading && !uploadingItemId ? 'Enviando...' : 'Enviar outro documento avulso'}</span>
+                          <input type="file" accept="image/*,.pdf" multiple className="absolute inset-0 cursor-pointer opacity-0" onChange={handleGeneralFiles} disabled={uploading} />
+                        </label>
+
+                        <div className="rounded-xl border border-white/10 bg-white/5 p-4">
+                          {docsLoading ? (
+                            <div className="text-white/40 text-xs text-center py-2">Carregando...</div>
+                          ) : clientOwnDocs.length > 0 ? (
+                            <ul className="space-y-2">
+                              {clientOwnDocs.map((doc) => (
+                                <li key={doc.id} className="flex items-center justify-between gap-2 text-xs text-white/80 border-b border-white/5 pb-2 last:border-b-0 last:pb-0">
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <FileText className="size-4 shrink-0 text-amber-300" />
+                                    <span className="truncate font-medium">{doc.title}</span>
+                                    {doc.status === 'under_analysis' && <span className="text-[9px] text-blue-400 bg-blue-500/10 border border-blue-500/20 rounded px-1">Análise</span>}
+                                    {doc.status === 'approved' && <span className="text-[9px] text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 rounded px-1">Ok</span>}
+                                    {doc.status === 'rejected' && <span className="text-[9px] text-red-400 bg-red-500/10 border border-red-500/20 rounded px-1">Corrigir</span>}
+                                  </div>
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => void handlePreviewFile(doc.title, doc.file_path, doc.mime_type)}
+                                      className="text-sky-300 hover:underline font-semibold"
+                                    >
+                                      Visualizar
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleDownloadFile(doc.file_path)}
+                                      className="text-amber-400 hover:underline"
+                                    >
+                                      Baixar
+                                    </button>
+                                  </div>
+                                </li>
+                              ))}
+                            </ul>
+                          ) : (
+                            <div className="text-white/40 text-xs text-center py-2">Nenhum outro arquivo avulso enviado.</div>
+                          )}
+                        </div>
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
             </div>
           )}
 
           {/* FINANCE TAB */}
-          {tab === 'finance' && (
-            <div className="space-y-6">
+          {tab === 'finance' && (() => {
+            const activeTxs = transactions.filter((t) => t.status !== 'cancelled');
+            const paidTotalCents = activeTxs
+              .filter((t) => t.status === 'paid')
+              .reduce((sum, t) => sum + (t.amount_cents || 0), 0);
+            const openTotalCents = activeTxs
+              .filter((t) => t.status !== 'paid')
+              .reduce((sum, t) => sum + (t.amount_cents || 0), 0);
+            const nextDueTx = activeTxs
+              .filter((t) => t.status !== 'paid' && t.due_date)
+              .sort((a, b) => String(a.due_date).localeCompare(String(b.due_date)))[0];
+            const storedPortalCpf = readPortalStorage('clientPortalCpf');
+
+            return (
+            <div className="space-y-4">
+              {!financeLoading && activeTxs.length > 0 ? (
+                <div className="grid grid-cols-3 gap-2.5">
+                  <div className="rounded-xl border border-emerald-400/20 bg-emerald-400/10 p-3">
+                    <div className="text-[10px] uppercase tracking-wider text-emerald-200/75">Total Pago</div>
+                    <div className="mt-1 text-sm font-bold text-emerald-200">{centsToBRL(paidTotalCents)}</div>
+                  </div>
+                  <div className="rounded-xl border border-amber-400/20 bg-amber-400/10 p-3">
+                    <div className="text-[10px] uppercase tracking-wider text-amber-200/75">Em Aberto</div>
+                    <div className="mt-1 text-sm font-bold text-amber-200">{centsToBRL(openTotalCents)}</div>
+                  </div>
+                  <div className="rounded-xl border border-white/10 bg-white/5 p-3">
+                    <div className="text-[10px] uppercase tracking-wider text-white/55">Próx. Vencimento</div>
+                    <div className="mt-1 text-sm font-bold text-white">
+                      {nextDueTx?.due_date ? formatDateOnlyBR(nextDueTx.due_date) : 'Em dia'}
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+
               <div className="rounded-xl border border-white/10 bg-white/5 p-4">
                 <div className="font-semibold text-white mb-3 flex items-center gap-1.5"><CreditCard className="w-4 h-4 text-amber-400" /> Extrato Financeiro</div>
                 {financeLoading ? <div className="text-white/40 text-sm">Carregando...</div> : transactions.length > 0 ? (
@@ -1344,7 +1542,30 @@ export function ClientPortalPage() {
                               Vencimento: {tx.due_date ? formatDateOnlyBR(tx.due_date) : 'Sem vencimento'}
                             </div>
                           </div>
-                          <div className="flex items-center gap-3">
+                          <div className="flex flex-wrap items-center gap-2">
+                            {isPaid ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  generatePaymentReceiptPdf({
+                                    txId: tx.id,
+                                    payerName: client?.name || 'Cliente',
+                                    payerDoc: storedPortalCpf ? formatCpfMask(storedPortalCpf) : null,
+                                    description: tx.description || 'Honorários advocatícios',
+                                    caseTitle: tx.case_title || null,
+                                    amountCents: tx.amount_cents,
+                                    paidDate: tx.occurred_on,
+                                    dueDate: tx.due_date,
+                                    paymentMethod: tx.payment_method,
+                                    accountLabel: asaas.accountLabel,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 rounded-xl border border-emerald-400/30 bg-emerald-400/15 px-3 py-1.5 text-xs font-bold text-emerald-200 hover:bg-emerald-400/25"
+                              >
+                                <FileText className="h-3.5 w-3.5" />
+                                Recibo PDF
+                              </button>
+                            ) : null}
                             {asaas.invoiceUrl ? (
                               <a
                                 href={asaas.invoiceUrl}
@@ -1356,7 +1577,7 @@ export function ClientPortalPage() {
                                     : 'bg-amber-400 text-neutral-950 hover:bg-amber-300 shadow-md shadow-amber-400/10'
                                 }`}
                               >
-                                {isPaid ? 'Ver Recibo' : 'Pagar PIX / Boleto'}
+                                {isPaid ? 'Comprovante' : 'Pagar PIX / Boleto'}
                               </a>
                             ) : null}
                             <div className={`font-semibold ${isPaid ? 'text-green-400' : 'text-amber-400'}`}>
@@ -1370,7 +1591,8 @@ export function ClientPortalPage() {
                 ) : <div className="text-white/40 text-sm text-center py-6">Nenhuma movimentação financeira encontrada.</div>}
               </div>
             </div>
-          )}
+            );
+          })()}
 
           {/* MESSAGES TAB */}
           {tab === 'messages' && (
@@ -1428,6 +1650,48 @@ export function ClientPortalPage() {
           )}
         </div>
       </div>
+
+      {/* Modal de Preview de Documento (PDF / Imagem) */}
+      {previewDoc ? (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-sm"
+          onClick={() => setPreviewDoc(null)}
+        >
+          <div
+            className="flex h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-white/15 bg-slate-950 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3 border-b border-white/10 px-5 py-3.5">
+              <div className="min-w-0 truncate text-sm font-semibold text-white">{previewDoc.title}</div>
+              <div className="flex items-center gap-2 shrink-0">
+                <a
+                  href={previewDoc.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn-ghost !py-1.5 !px-3 !text-xs"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Abrir / Baixar
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setPreviewDoc(null)}
+                  className="rounded-lg p-1.5 text-white/60 hover:bg-white/10 hover:text-white"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 overflow-auto bg-neutral-900 p-2 flex items-center justify-center">
+              {previewDoc.isImage ? (
+                <img src={previewDoc.url} alt={previewDoc.title} className="max-h-full max-w-full rounded-lg object-contain" />
+              ) : (
+                <iframe src={previewDoc.url} title={previewDoc.title} className="h-full w-full rounded-lg bg-white" />
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {/* Modal de Assinatura Eletrônica */}
       {signatureModalOpen && signingChecklistItem && (

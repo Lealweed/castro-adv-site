@@ -7,6 +7,7 @@ import {
   Copy,
   DollarSign,
   ExternalLink,
+  FileText,
   Landmark,
   MessageCircle,
   Pencil,
@@ -29,6 +30,7 @@ import {
   loadClientTransactions,
   type FinanceTx,
 } from '@/lib/finance';
+import { generatePaymentReceiptPdf } from '@/lib/receiptGenerator';
 import { getAuthedUser, requireSupabase } from '@/lib/supabaseDb';
 import { Card } from '@/ui/widgets/Card';
 
@@ -726,6 +728,31 @@ export function CaseFeesSection({
                             {copiedId === tx.id ? 'Copiado' : 'Copiar'}
                           </button>
                         </>
+                      ) : null}
+
+                      {paid ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            generatePaymentReceiptPdf({
+                              txId: tx.id,
+                              payerName: client?.name || tx.client_name || 'Cliente',
+                              payerDoc: client?.cpf || client?.cnpj || null,
+                              description: tx.description || 'Honorários advocatícios',
+                              caseTitle: tx.case_title || caseTitle || null,
+                              amountCents: tx.amount_cents,
+                              paidDate: tx.occurred_on,
+                              dueDate: tx.due_date,
+                              paymentMethod: tx.payment_method,
+                              accountLabel: asaas.accountLabel,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/30 bg-emerald-400/10 px-2 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-400/20"
+                          title="Baixar Recibo Timbrado em PDF"
+                        >
+                          <FileText className="h-3 w-3" />
+                          Recibo PDF
+                        </button>
                       ) : null}
 
                       {!paid && !cancelled ? (

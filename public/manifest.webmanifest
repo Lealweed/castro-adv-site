@@ -1,0 +1,17 @@
+{
+  "name": "Castro & Oliveira — Portal & CRM Jurídico",
+  "short_name": "Castro & Oliveira",
+  "start_url": "/portal",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#050811",
+  "theme_color": "#0ea5e9",
+  "icons": [
+    {
+      "src": "/brand/logo.jpg",
+      "sizes": "512x512",
+      "type": "image/jpeg",
+      "purpose": "any"
+    }
+  ]
+}

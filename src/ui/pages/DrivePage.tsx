@@ -1,6 +1,29 @@
 import { useEffect, useMemo, useState, useRef } from 'react';
 import { Link } from 'react-router-dom';
-import { FileText, Download, Trash2, Eye, EyeOff, Bot, Upload, Layers, CheckCircle2, AlertCircle, Clock, Check, X, RefreshCw, HardDrive, Sparkles, Send, FolderCheck } from 'lucide-react';
+import {
+  AlertCircle,
+  Bot,
+  Check,
+  CheckCircle2,
+  Clock,
+  Download,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  FileText,
+  Folder,
+  FolderCheck,
+  FolderOpen,
+  HardDrive,
+  Layers,
+  List,
+  RefreshCw,
+  Send,
+  Sparkles,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
 import PizZip from 'pizzip';
 
 import { Card } from '@/ui/widgets/Card';
@@ -43,6 +66,14 @@ export function DrivePage() {
   const [error, setError] = useState<string | null>(null);
 
   const [mainTab, setMainTab] = useState<'files' | 'reviews'>('files');
+  const [viewMode, setViewMode] = useState<'folders' | 'list'>('folders');
+  const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
+  const [previewFile, setPreviewFile] = useState<{
+    title: string;
+    url: string;
+    isPdf: boolean;
+    isImage: boolean;
+  } | null>(null);
   const [q, setQ] = useState('');
   const [isAdmin, setIsAdmin] = useState(false);
   const [type, setType] = useState<'all' | 'pdf' | 'image' | 'doc' | 'other'>('all');
@@ -116,13 +147,13 @@ export function DrivePage() {
       const role = await getMyOfficeRole().catch(() => '');
       setIsAdmin(role === 'admin');
 
-      // 1) Fetch documents
+      // 1) Fetch documents (include checklist_item_id and category so Revisões & Pastas funcionem corretamente)
       const { data, error: fetchErr } = await sb
         .from('documents')
-        .select('id,user_id,client_id,case_id,task_id,kind,title,file_path,mime_type,size_bytes,created_at,is_public,is_active,client:clients(name)')
+        .select('id,user_id,client_id,case_id,task_id,kind,category,checklist_item_id,title,file_path,mime_type,size_bytes,created_at,is_public,is_active,client:clients(name)')
         .eq('is_active', true)
         .order('created_at', { ascending: false })
-        .limit(200);
+        .limit(500);
 
       if (fetchErr) throw new Error(fetchErr.message);
 
@@ -193,6 +224,23 @@ export function DrivePage() {
         return hay.includes(term);
       });
   }, [rows, q, type, visibility]);
+
+  const folderGroups = useMemo(() => {
+    const map = new Map<string, { clientId: string; clientName: string; docs: (DocumentRow & { client_name?: string })[] }>();
+    for (const d of filtered) {
+      const cid = d.client_id || 'sem-cliente';
+      const cname = d.client_name || 'Sem Cliente Vinculado';
+      if (!map.has(cid)) {
+        map.set(cid, { clientId: cid, clientName: cname, docs: [] });
+      }
+      map.get(cid)!.docs.push(d);
+    }
+    return Array.from(map.values()).sort((a, b) => a.clientName.localeCompare(b.clientName, 'pt-BR'));
+  }, [filtered]);
+
+  function toggleFolder(clientId: string) {
+    setExpandedFolders((prev) => ({ ...prev, [clientId]: !prev[clientId] }));
+  }
 
   const [analyzingDoc, setAnalyzingDoc] = useState<string | null>(null);
   const [aiDocModal, setAiDocModal] = useState<{
@@ -319,6 +367,23 @@ export function DrivePage() {
       window.open(url, '_blank', 'noopener,noreferrer');
     } catch (err: any) {
       alert('Falha ao gerar link de download: ' + err.message);
+    }
+  }
+
+  async function onPreview(doc: DocumentRow) {
+    try {
+      const url = await getDocumentDownloadUrl(doc.file_path, doc.id);
+      const mt = String(doc.mime_type || '').toLowerCase();
+      const fp = doc.file_path.toLowerCase();
+      const isPdf = mt.includes('pdf') || fp.endsWith('.pdf');
+      const isImage = mt.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(fp);
+      if (!isPdf && !isImage) {
+        window.open(url, '_blank', 'noopener,noreferrer');
+        return;
+      }
+      setPreviewFile({ title: doc.title, url, isPdf, isImage });
+    } catch (err: any) {
+      alert('Falha ao abrir visualização: ' + err.message);
     }
   }
 
@@ -736,13 +801,23 @@ export function DrivePage() {
                         <td className="px-4 py-4 text-right">
                           <div className="flex items-center justify-end gap-1.5">
                             {item.linkedDoc && (
-                              <button 
-                                onClick={() => onDownload(item.linkedDoc)} 
-                                className="btn-ghost !rounded-lg !p-2" 
-                                title="Baixar e Visualizar"
-                              >
-                                <Download className="w-4 h-4 text-white/70" />
-                              </button>
+                              <>
+                                <button
+                                  onClick={() => void onPreview(item.linkedDoc)}
+                                  className="btn-ghost !rounded-lg !px-2.5 !py-1.5 !text-xs text-sky-300"
+                                  title="Visualizar no navegador"
+                                >
+                                  <Eye className="w-3.5 h-3.5 mr-1 inline" />
+                                  Ver
+                                </button>
+                                <button
+                                  onClick={() => onDownload(item.linkedDoc)}
+                                  className="btn-ghost !rounded-lg !p-2"
+                                  title="Baixar"
+                                >
+                                  <Download className="w-4 h-4 text-white/70" />
+                                </button>
+                              </>
                             )}
 
                             <button 
@@ -810,7 +885,174 @@ export function DrivePage() {
             </div>
           </div>
 
-          <Card className="p-0 overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs text-white/55">
+              Exibindo <b>{filtered.length}</b> arquivo(s) em <b>{folderGroups.length}</b> pasta(s) de clientes.
+            </div>
+            <div className="inline-flex rounded-xl border border-white/10 bg-white/5 p-1">
+              <button
+                type="button"
+                onClick={() => setViewMode('folders')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                  viewMode === 'folders' ? 'bg-sky-500/25 text-sky-100 border border-sky-400/40' : 'text-white/65 hover:text-white'
+                }`}
+              >
+                <Folder className="h-3.5 w-3.5" />
+                Pastas por Cliente
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('list')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                  viewMode === 'list' ? 'bg-sky-500/25 text-sky-100 border border-sky-400/40' : 'text-white/65 hover:text-white'
+                }`}
+              >
+                <List className="h-3.5 w-3.5" />
+                Lista Geral
+              </button>
+            </div>
+          </div>
+
+          {!loading && filtered.length > 0 && viewMode === 'folders' ? (
+            <div className="space-y-3">
+              {folderGroups.map((group) => {
+                const isOpen = expandedFolders[group.clientId] ?? folderGroups.length <= 3;
+                return (
+                  <Card key={group.clientId} className="p-0 overflow-hidden border-white/10">
+                    <div className="flex flex-wrap items-center justify-between gap-3 bg-white/[0.03] px-4 py-3">
+                      <button
+                        type="button"
+                        onClick={() => toggleFolder(group.clientId)}
+                        className="flex flex-1 items-center gap-3 text-left min-w-0"
+                      >
+                        {isOpen ? (
+                          <FolderOpen className="h-5 w-5 text-amber-300 shrink-0" />
+                        ) : (
+                          <Folder className="h-5 w-5 text-sky-300 shrink-0" />
+                        )}
+                        <div className="min-w-0">
+                          <div className="truncate text-sm font-semibold text-white">{group.clientName}</div>
+                          <div className="text-[11px] text-white/50">
+                            {group.docs.length} arquivo{group.docs.length === 1 ? '' : 's'}
+                          </div>
+                        </div>
+                      </button>
+
+                      <div className="flex items-center gap-2">
+                        {group.clientId !== 'sem-cliente' ? (
+                          <Link
+                            to={`/app/clientes/${group.clientId}`}
+                            className="btn-ghost !rounded-lg !px-2.5 !py-1 !text-[11px]"
+                          >
+                            Abrir Ficha 360º
+                          </Link>
+                        ) : null}
+                        <button
+                          type="button"
+                          onClick={() => toggleFolder(group.clientId)}
+                          className="btn-ghost !rounded-lg !px-2.5 !py-1 !text-[11px]"
+                        >
+                          {isOpen ? 'Recolher' : 'Abrir Pasta'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {isOpen ? (
+                      <div className="divide-y divide-white/5">
+                        {group.docs.map((d) => {
+                          const canPreview =
+                            d.mime_type?.includes('pdf') ||
+                            d.mime_type?.startsWith('image/') ||
+                            /\.(pdf|png|jpe?g|webp|gif)$/i.test(d.file_path);
+                          return (
+                            <div
+                              key={d.id}
+                              className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs hover:bg-white/[0.02]"
+                            >
+                              <div className="min-w-0 flex-1 space-y-0.5">
+                                <div className="flex flex-wrap items-center gap-2 font-semibold text-white">
+                                  <FileText className="h-3.5 w-3.5 text-sky-300 shrink-0" />
+                                  <span className="truncate">{d.title}</span>
+                                  {d.kind === 'template' ? (
+                                    <span className="badge border-blue-500/30 bg-blue-500/10 text-blue-300 text-[10px]">
+                                      Modelo
+                                    </span>
+                                  ) : d.is_public ? (
+                                    <span className="badge border-emerald-400/30 bg-emerald-400/10 text-emerald-300 text-[10px]">
+                                      No Portal
+                                    </span>
+                                  ) : (
+                                    <span className="badge text-[10px]">Interno</span>
+                                  )}
+                                </div>
+                                <div className="text-[11px] text-white/45">
+                                  {new Date(d.created_at).toLocaleDateString('pt-BR')}
+                                  {d.size_bytes ? ` · ${(d.size_bytes / 1024 / 1024).toFixed(2)} MB` : ''}
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {canPreview ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => void onPreview(d)}
+                                    className="btn-ghost !border-sky-400/25 !text-sky-200 !rounded-lg !px-2.5 !py-1 !text-[11px]"
+                                  >
+                                    <Eye className="w-3 h-3 mr-1 inline" />
+                                    Visualizar
+                                  </button>
+                                ) : null}
+                                {(d.mime_type?.includes('pdf') || d.mime_type?.includes('word')) ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => void onAnalyzeWithAI(d)}
+                                    disabled={analyzingDoc === d.id}
+                                    className="btn-ghost !border-amber-500/20 !text-amber-200 !rounded-lg !px-2.5 !py-1 !text-[11px]"
+                                  >
+                                    <Bot className="w-3 h-3 mr-1 inline" />
+                                    {analyzingDoc === d.id ? 'Lendo…' : 'IA'}
+                                  </button>
+                                ) : null}
+                                {d.kind !== 'template' ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => void onTogglePublic(d)}
+                                    className="btn-ghost !border-white/10 !rounded-lg !px-2.5 !py-1 !text-[11px]"
+                                  >
+                                    {d.is_public ? 'Ocultar' : 'Publicar'}
+                                  </button>
+                                ) : null}
+                                <button
+                                  type="button"
+                                  onClick={() => void onDownload(d)}
+                                  className="btn-ghost !rounded-lg !p-1.5"
+                                  title="Baixar"
+                                >
+                                  <Download className="w-3.5 h-3.5 text-white/75" />
+                                </button>
+                                {isAdmin ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => void onDelete(d)}
+                                    className="btn-ghost !border-transparent hover:!bg-red-500/10 hover:!text-red-400 !rounded-lg !p-1.5"
+                                    title="Excluir"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                ) : null}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                  </Card>
+                );
+              })}
+            </div>
+          ) : null}
+
+          <Card className={`p-0 overflow-hidden ${!loading && filtered.length > 0 && viewMode === 'folders' ? 'hidden' : ''}`}>
             {loading ? <div className="p-10 text-center text-sm text-white/50 animate-pulse">Carregando documentos...</div> : null}
 
             {!loading && filtered.length === 0 ? (
@@ -894,6 +1136,16 @@ export function DrivePage() {
                           </td>
                           <td className="px-4 py-4 text-right">
                             <div className="flex items-center justify-end gap-2">
+                              {(d.mime_type?.includes('pdf') || d.mime_type?.startsWith('image/') || /\.(pdf|png|jpe?g|webp|gif)$/i.test(d.file_path)) && (
+                                <button
+                                  type="button"
+                                  onClick={() => void onPreview(d)}
+                                  className="btn-ghost !border-sky-400/25 !text-sky-200 !rounded-lg !px-2.5 !py-1.5 !text-xs flex items-center gap-1 hover:bg-sky-500/10"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                  Ver
+                                </button>
+                              )}
                               {(d.mime_type?.includes('pdf') || d.mime_type?.includes('word')) && (
                                 <button 
                                   onClick={() => void onAnalyzeWithAI(d)} 
@@ -929,6 +1181,48 @@ export function DrivePage() {
           </Card>
         </div>
       )}
+
+      {/* Modal Inline de Visualização (PDF / Imagem) */}
+      {previewFile ? (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-sm"
+          onClick={() => setPreviewFile(null)}
+        >
+          <div
+            className="flex h-[88vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-white/15 bg-slate-950 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3 border-b border-white/10 px-5 py-3.5">
+              <div className="min-w-0 truncate text-sm font-semibold text-white">{previewFile.title}</div>
+              <div className="flex items-center gap-2 shrink-0">
+                <a
+                  href={previewFile.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn-ghost !py-1.5 !px-3 !text-xs"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  Abrir em Nova Aba
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setPreviewFile(null)}
+                  className="rounded-lg p-1.5 text-white/60 hover:bg-white/10 hover:text-white"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 overflow-auto bg-neutral-900 p-2 flex items-center justify-center">
+              {previewFile.isImage ? (
+                <img src={previewFile.url} alt={previewFile.title} className="max-h-full max-w-full rounded-lg object-contain" />
+              ) : (
+                <iframe src={previewFile.url} title={previewFile.title} className="h-full w-full rounded-lg bg-white" />
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {/* Modal Real de Análise Jurídica de Documento (IA) */}
       {aiDocModal ? (

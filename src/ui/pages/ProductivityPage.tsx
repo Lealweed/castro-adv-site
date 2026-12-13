@@ -2,15 +2,19 @@ import { useEffect, useMemo, useState } from 'react';
 import type { LucideIcon } from 'lucide-react';
 import {
   Activity,
+  Award,
   BarChart3,
+  Briefcase,
   CalendarDays,
   CheckCircle2,
   ClipboardList,
   Clock3,
   Download,
   FileText,
+  Landmark,
   Lock,
   MessageSquareText,
+  RefreshCw,
   Send,
   ShieldCheck,
   Unlock,
@@ -19,6 +23,8 @@ import {
 } from 'lucide-react';
 
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { extractAsaasInfo } from '@/lib/asaas';
+import { centsToBRL } from '@/lib/finance';
 import { getMyOfficeId, listOfficeMemberProfiles, type OfficeMemberProfile } from '@/lib/officeContext';
 import { getMyOfficeRole } from '@/lib/roles';
 import { getAuthedUser, requireSupabase } from '@/lib/supabaseDb';
@@ -60,6 +66,38 @@ type TeamWeeklyStatus = {
 };
 
 type ReportDisplayStatus = 'draft' | 'submitted' | 'missing';
+
+type TaskScoreMember = {
+  userId: string;
+  name: string;
+  role: string;
+  score: number;
+  petitionsCount: number;
+  tasksDoneCount: number;
+  tasksOverdue: number;
+  slaPercent: number;
+  activeCases: number;
+  agendaCommitments: number;
+  agendaDeadlines: number;
+  docsUploaded: number;
+};
+
+type AccountRevenueRow = {
+  accountLabel: string;
+  paidCents: number;
+  plannedCents: number;
+  overdueCount: number;
+  txCount: number;
+};
+
+type TaskScoreSnapshot = {
+  members: TaskScoreMember[];
+  revenueByAccount: AccountRevenueRow[];
+  totalScore: number;
+  totalTasksDone: number;
+  totalOverdue: number;
+  avgSlaPercent: number;
+};
 
 const REPORT_COLUMNS = '*';
 
@@ -270,7 +308,10 @@ export function ProductivityPage() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
-  const [managerTab, setManagerTab] = useState<'mine' | 'team'>('team');
+  const [managerTab, setManagerTab] = useState<'mine' | 'team' | 'taskscore'>('team');
+  const [tsPeriod, setTsPeriod] = useState<'7d' | '30d' | 'month'>('month');
+  const [tsLoading, setTsLoading] = useState(false);
+  const [tsSnapshot, setTsSnapshot] = useState<TaskScoreSnapshot | null>(null);
 
   const [selectedWeekStart, setSelectedWeekStart] = useState(() => toDateInput(startOfWeek(new Date())));
   const [currentReportId, setCurrentReportId] = useState<string | null>(null);
@@ -319,6 +360,181 @@ export function ProductivityPage() {
       setManagerTab('team');
     }
   }, [isManager]);
+
+  async function loadTaskScore(period: '7d' | '30d' | 'month', oid: string) {
+    setTsLoading(true);
+    try {
+      const sb = requireSupabase();
+      const now = new Date();
+      let startDateObj: Date;
+      if (period === '7d') {
+        startDateObj = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+      } else if (period === '30d') {
+        startDateObj = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+      } else {
+        startDateObj = new Date(now.getFullYear(), now.getMonth(), 1);
+      }
+      const startIso = startDateObj.toISOString();
+      const startYmd = startIso.slice(0, 10);
+      const todayYmd = now.toISOString().slice(0, 10);
+
+      const [membersRes, profiles, tasksRes, casesRes, agendaRes, docsRes, finRes] = await Promise.all([
+        sb.from('office_members').select('user_id,role').eq('office_id', oid).limit(100),
+        listOfficeMemberProfiles(oid).catch(() => [] as OfficeMemberProfile[]),
+        sb.from('tasks').select('id,title,assigned_to_user_id,status_v2,done_at,due_at').limit(3000),
+        sb.from('cases').select('id,responsible_user_id,status').eq('office_id', oid).limit(2000),
+        sb.from('agenda_items').select('id,kind,responsible_user_id,starts_at,due_date,status').eq('office_id', oid).limit(2000),
+        sb.from('documents').select('id,user_id,created_at').gte('created_at', startIso).limit(2000),
+        sb.from('finance_transactions').select('id,type,status,amount_cents,occurred_on,due_date,notes').eq('office_id', oid).limit(2000),
+      ]);
+
+      const profMap = new Map<string, OfficeMemberProfile>(profiles.map((p) => [p.user_id, p]));
+      const memberRows = (membersRes.data || []) as OfficeMemberRow[];
+      const allTasks = (tasksRes.data || []) as any[];
+      const allCases = (casesRes.data || []) as any[];
+      const allAgenda = (agendaRes.data || []) as any[];
+      const periodDocs = (docsRes.data || []) as any[];
+      const allFin = (finRes.data || []) as any[];
+
+      const pieceRegex = /peti[cç]|recurso|contesta[cç]|contrato|minuta|parecer|inicial/i;
+      const nowMs = now.getTime();
+      const startMs = startDateObj.getTime();
+
+      const scoredMembers: TaskScoreMember[] = memberRows.map((m) => {
+        const prof = profMap.get(m.user_id);
+        const name = prof?.display_name || prof?.email || 'Colaborador';
+
+        const myTasks = allTasks.filter((t) => t.assigned_to_user_id === m.user_id);
+        const doneInPeriod = myTasks.filter((t) => {
+          if (String(t.status_v2 || '').toLowerCase() !== 'done') return false;
+          if (!t.done_at) return true;
+          return new Date(t.done_at).getTime() >= startMs;
+        });
+
+        let petitionsCount = 0;
+        let otherTasksCount = 0;
+        let doneOnTime = 0;
+
+        for (const t of doneInPeriod) {
+          if (pieceRegex.test(String(t.title || ''))) {
+            petitionsCount += 1;
+          } else {
+            otherTasksCount += 1;
+          }
+          if (!t.due_at || !t.done_at || new Date(t.done_at).getTime() <= new Date(t.due_at).getTime()) {
+            doneOnTime += 1;
+          }
+        }
+
+        const tasksOverdue = myTasks.filter((t) => {
+          const st = String(t.status_v2 || '').toLowerCase();
+          return st !== 'done' && st !== 'cancelled' && t.due_at && new Date(t.due_at).getTime() < nowMs;
+        }).length;
+
+        const slaBase = doneInPeriod.length + tasksOverdue;
+        const slaPercent = slaBase > 0 ? Math.round((doneOnTime / slaBase) * 100) : 100;
+
+        const activeCases = allCases.filter(
+          (c) =>
+            c.responsible_user_id === m.user_id &&
+            !['arquivado', 'encerrado', 'closed'].includes(String(c.status || '').toLowerCase()),
+        ).length;
+
+        const agendaCommitments = allAgenda.filter(
+          (a) =>
+            a.responsible_user_id === m.user_id &&
+            a.kind === 'commitment' &&
+            a.starts_at &&
+            String(a.starts_at).slice(0, 10) >= startYmd,
+        ).length;
+
+        const agendaDeadlines = allAgenda.filter(
+          (a) =>
+            a.responsible_user_id === m.user_id &&
+            a.kind === 'deadline' &&
+            String(a.status || '').toLowerCase() === 'done' &&
+            a.due_date &&
+            a.due_date >= startYmd,
+        ).length;
+
+        const docsUploaded = periodDocs.filter((d) => d.user_id === m.user_id).length;
+
+        const score =
+          petitionsCount * 35 +
+          otherTasksCount * 15 +
+          agendaCommitments * 30 +
+          agendaDeadlines * 25 +
+          docsUploaded * 10;
+
+        return {
+          userId: m.user_id,
+          name,
+          role: m.role,
+          score,
+          petitionsCount,
+          tasksDoneCount: doneInPeriod.length,
+          tasksOverdue,
+          slaPercent,
+          activeCases,
+          agendaCommitments,
+          agendaDeadlines,
+          docsUploaded,
+        };
+      });
+
+      scoredMembers.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name, 'pt-BR'));
+
+      const accMap = new Map<string, AccountRevenueRow>();
+      for (const tx of allFin) {
+        if (tx.type !== 'income' || tx.status === 'cancelled') continue;
+        const info = extractAsaasInfo(tx.notes);
+        const label = info.accountLabel || (info.isAsaas ? 'Asaas (Principal)' : 'Lançamento Direto / PDV');
+        if (!accMap.has(label)) {
+          accMap.set(label, { accountLabel: label, paidCents: 0, plannedCents: 0, overdueCount: 0, txCount: 0 });
+        }
+        const entry = accMap.get(label)!;
+        entry.txCount += 1;
+        const cents = Number(tx.amount_cents || 0);
+        if (tx.status === 'paid') {
+          entry.paidCents += cents;
+        } else {
+          entry.plannedCents += cents;
+          if (tx.due_date && tx.due_date < todayYmd) {
+            entry.overdueCount += 1;
+          }
+        }
+      }
+
+      const revenueByAccount = Array.from(accMap.values()).sort(
+        (a, b) => b.paidCents + b.plannedCents - (a.paidCents + a.plannedCents),
+      );
+
+      const totalScore = scoredMembers.reduce((s, m) => s + m.score, 0);
+      const totalTasksDone = scoredMembers.reduce((s, m) => s + m.tasksDoneCount, 0);
+      const totalOverdue = scoredMembers.reduce((s, m) => s + m.tasksOverdue, 0);
+      const avgSlaPercent = scoredMembers.length
+        ? Math.round(scoredMembers.reduce((s, m) => s + m.slaPercent, 0) / scoredMembers.length)
+        : 100;
+
+      setTsSnapshot({
+        members: scoredMembers,
+        revenueByAccount,
+        totalScore,
+        totalTasksDone,
+        totalOverdue,
+        avgSlaPercent,
+      });
+    } catch {
+      // keep silent if analytics query fails partially
+    } finally {
+      setTsLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!officeId) return;
+    void loadTaskScore(tsPeriod, officeId);
+  }, [officeId, tsPeriod]);
 
   useEffect(() => {
     if (!userId) return;
@@ -1055,6 +1271,154 @@ export function ProductivityPage() {
     </>
   );
 
+  const topScore = Math.max(1, ...(tsSnapshot?.members.map((m) => m.score) || [1]));
+
+  const taskScoreContent = (
+    <div className="space-y-6">
+      <Card className="border-sky-400/20">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2 text-sm font-semibold text-white">
+              <Award className="h-4 w-4 text-amber-300" />
+              <span>TaskScore Automático (Tempo Real do CRM)</span>
+            </div>
+            <p className="mt-0.5 text-xs text-white/60">
+              Pontuação calculada automaticamente: Peças/Minutas (35 pts) · Tarefas (15 pts) · Audiências/Reuniões (30 pts) · Prazos (25 pts) · Documentos (10 pts).
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex rounded-xl border border-white/10 bg-white/5 p-1">
+              {[
+                { id: '7d', label: '7 dias' },
+                { id: '30d', label: '30 dias' },
+                { id: 'month', label: 'Mês Atual' },
+              ].map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setTsPeriod(opt.id as '7d' | '30d' | 'month')}
+                  className={`rounded-lg px-3 py-1 text-xs font-semibold transition ${
+                    tsPeriod === opt.id ? 'bg-sky-500/25 text-sky-100 border border-sky-400/40' : 'text-white/65 hover:text-white'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            {officeId ? (
+              <button
+                type="button"
+                onClick={() => void loadTaskScore(tsPeriod, officeId)}
+                disabled={tsLoading}
+                className="btn-ghost !py-1.5 !px-3 !text-xs"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${tsLoading ? 'animate-spin' : ''}`} />
+                Atualizar
+              </button>
+            ) : null}
+          </div>
+        </div>
+      </Card>
+
+      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+        <NumberCard icon={Award} label="TaskScore da Equipe" value={tsSnapshot?.totalScore ?? 0} tone="gold" />
+        <NumberCard icon={CheckCircle2} label="Tarefas Concluídas" value={tsSnapshot?.totalTasksDone ?? 0} tone="emerald" />
+        <NumberCard icon={ShieldCheck} label="SLA Médio no Prazo" value={`${tsSnapshot?.avgSlaPercent ?? 100}%`} tone="sky" />
+        <NumberCard icon={Clock3} label="Tarefas Atrasadas" value={tsSnapshot?.totalOverdue ?? 0} tone="gold" />
+      </div>
+
+      <Card>
+        <div className="text-sm font-semibold text-white mb-4">Ranking Automático por Colaborador</div>
+        {tsLoading && !tsSnapshot ? (
+          <div className="text-sm text-white/60 py-4">Calculando métricas do CRM…</div>
+        ) : (tsSnapshot?.members.length ?? 0) === 0 ? (
+          <div className="text-sm text-white/60 py-4">Nenhum membro encontrado.</div>
+        ) : (
+          <div className="space-y-3">
+            {tsSnapshot?.members.map((m, idx) => {
+              const widthPct = Math.max(4, Math.round((m.score / topScore) * 100));
+              return (
+                <div key={m.userId} className="rounded-xl border border-white/10 bg-white/5 p-4 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5">
+                      <span className="inline-flex size-7 items-center justify-center rounded-lg border border-amber-400/30 bg-amber-400/15 font-mono text-xs font-bold text-amber-200">
+                        #{idx + 1}
+                      </span>
+                      <div>
+                        <div className="text-sm font-semibold text-white">{m.name}</div>
+                        <div className="text-[11px] text-white/55">{toRoleLabel(m.role)} · {m.activeCases} caso(s) ativo(s)</div>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className={`badge text-[10px] ${m.tasksOverdue > 0 ? 'border-rose-400/30 bg-rose-500/15 text-rose-200' : 'border-emerald-400/30 bg-emerald-400/10 text-emerald-200'}`}>
+                        SLA {m.slaPercent}% {m.tasksOverdue > 0 ? `(${m.tasksOverdue} atras.)` : ''}
+                      </span>
+                      <span className="rounded-lg bg-amber-400/15 border border-amber-400/30 px-2.5 py-1 text-xs font-bold text-amber-200">
+                        {m.score} pts
+                      </span>
+                    </div>
+                  </div>
+                  <div className="h-2 overflow-hidden rounded-full bg-white/10">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-sky-400 via-amber-300 to-emerald-400 transition-all duration-500"
+                      style={{ width: `${m.score > 0 ? widthPct : 2}%` }}
+                    />
+                  </div>
+                  <div className="flex flex-wrap gap-2 text-[11px] text-white/65">
+                    <span>Peças/Minutas: <b className="text-white">{m.petitionsCount}</b></span>
+                    <span>· Tarefas: <b className="text-white">{m.tasksDoneCount}</b></span>
+                    <span>· Agenda: <b className="text-white">{m.agendaCommitments + m.agendaDeadlines}</b></span>
+                    <span>· Documentos: <b className="text-white">{m.docsUploaded}</b></span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </Card>
+
+      <Card className="border-emerald-400/20">
+        <div className="flex items-center gap-2 text-sm font-semibold text-white mb-1">
+          <Landmark className="h-4 w-4 text-emerald-300" />
+          <span>Receitas por Conta Asaas / Origem</span>
+        </div>
+        <p className="text-xs text-white/60 mb-4">
+          Consolidado financeiro por conta receptora (útil para separar recebimentos do Escritório e de cada advogada).
+        </p>
+
+        {(tsSnapshot?.revenueByAccount.length ?? 0) === 0 ? (
+          <div className="text-sm text-white/55">Nenhuma receita lançada ainda.</div>
+        ) : (
+          <div className="grid gap-3 md:grid-cols-2">
+            {tsSnapshot?.revenueByAccount.map((acc) => (
+              <div key={acc.accountLabel} className="rounded-xl border border-white/10 bg-white/5 p-4 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-semibold text-white text-sm">
+                    <Briefcase className="h-4 w-4 text-amber-300" />
+                    <span>{acc.accountLabel}</span>
+                  </div>
+                  <span className="badge text-[10px]">{acc.txCount} parcela(s)</span>
+                </div>
+                <div className="grid grid-cols-2 gap-2 text-xs pt-1">
+                  <div className="rounded-lg bg-emerald-500/10 border border-emerald-400/20 p-2.5">
+                    <div className="text-emerald-200/75 text-[10px] uppercase">Recebido</div>
+                    <div className="mt-0.5 font-bold text-emerald-200 text-sm">{centsToBRL(acc.paidCents)}</div>
+                  </div>
+                  <div className="rounded-lg bg-amber-500/10 border border-amber-400/20 p-2.5">
+                    <div className="text-amber-200/75 text-[10px] uppercase">
+                      A Receber {acc.overdueCount > 0 ? `(${acc.overdueCount} venc.)` : ''}
+                    </div>
+                    <div className="mt-0.5 font-bold text-amber-200 text-sm">{centsToBRL(acc.plannedCents)}</div>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
+    </div>
+  );
+
   return (
     <div className="space-y-6">
       <div className="relative overflow-hidden rounded-2xl border border-white/[0.08] bg-slate-950/60 p-5 shadow-[inset_0_1px_0_rgba(255,255,255,0.05),0_12px_32px_-12px_rgba(0,0,0,0.5)] backdrop-blur-xl sm:p-6">
@@ -1135,8 +1499,11 @@ export function ProductivityPage() {
       ) : null}
 
       {!bootLoading && isManager ? (
-        <Tabs value={managerTab} onValueChange={(value) => setManagerTab(value as 'mine' | 'team')} className="w-full">
-          <TabsList className="grid w-full max-w-[420px] grid-cols-2 rounded-2xl border border-white/15 bg-gradient-to-r from-white/10 to-white/5 p-1 shadow-[inset_0_1px_0_rgba(255,255,255,0.1)]">
+        <Tabs value={managerTab} onValueChange={(value) => setManagerTab(value as 'mine' | 'team' | 'taskscore')} className="w-full">
+          <TabsList className="grid w-full max-w-[640px] grid-cols-3 rounded-2xl border border-white/15 bg-gradient-to-r from-white/10 to-white/5 p-1 shadow-[inset_0_1px_0_rgba(255,255,255,0.1)]">
+            <TabsTrigger value="taskscore" className="rounded-xl text-white/75 data-[state=active]:bg-white data-[state=active]:text-neutral-950">
+              TaskScore Automático (CRM)
+            </TabsTrigger>
             <TabsTrigger value="team" className="rounded-xl text-white/75 data-[state=active]:bg-white data-[state=active]:text-neutral-950">
               Painel da equipe
             </TabsTrigger>
@@ -1144,6 +1511,10 @@ export function ProductivityPage() {
               Meu checklist
             </TabsTrigger>
           </TabsList>
+
+          <TabsContent value="taskscore" className="mt-4 space-y-6">
+            {taskScoreContent}
+          </TabsContent>
 
           <TabsContent value="team" className="mt-4 space-y-6">
             {teamLoading ? (
