@@ -70,32 +70,38 @@ const areas: Array<{ title: string; icon: LucideIcon; items: string[] }> = [
   },
 ];
 
-const team = [
+type TeamMember = {
+  name: string;
+  role: string;
+  oab?: string;
+  bio: string;
+  photo: string;
+  photoPosition?: string;
+};
+
+const team: TeamMember[] = [
   {
     name: 'Letícia Oliveira',
     role: 'Advogada',
     oab: 'OAB/PA 28811',
+    photo: '/team/leticia.jpg',
+    photoPosition: 'object-top',
     bio: 'Atuação com foco em orientação jurídica, análise técnica e acompanhamento responsável de demandas cíveis e familiares.',
   },
   {
     name: 'Zuleide Castro',
     role: 'Advogada',
+    oab: 'OAB/PA 15388-A',
+    photo: '/team/zuleide.jpg',
+    photoPosition: 'object-top',
     bio: 'Atendimento humanizado e condução estratégica de casos, com comunicação clara e organização das informações do cliente.',
-  },
-  {
-    name: 'Victor',
-    role: 'Controller Jurídico',
-    bio: 'Gestão interna, padronização de rotinas e apoio à organização de documentos, prazos e atendimentos do escritório.',
   },
   {
     name: 'Olga',
     role: 'Assessora Jurídica',
+    photo: '/team/olga.jpg',
+    photoPosition: 'object-top',
     bio: 'Apoio operacional e jurídico: triagem de informações, preparação de documentos e suporte ao fluxo de atendimento.',
-  },
-  {
-    name: 'Maria',
-    role: 'Assessora Jurídica',
-    bio: 'Suporte ao time jurídico, organização de demandas e acompanhamento de atividades para manter o atendimento ágil.',
   },
 ];
 
@@ -238,30 +244,33 @@ function AreaCard({ area, wide = false }: { area: (typeof areas)[number]; wide?:
   );
 }
 
-function TeamCard({ member }: { member: (typeof team)[number] }) {
-  const initials = member.name
-    .split(' ')
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((s) => s[0]!.toUpperCase())
-    .join('');
+function TeamCard({ member }: { member: TeamMember }) {
   return (
-    <div className="group rounded-2xl border border-white/[0.08] bg-slate-950/65 p-6 backdrop-blur-xl transition-all duration-300 hover:-translate-y-0.5 hover:border-sky-400/30">
-      <div className="mb-4 flex items-center gap-4">
-        <div className="grid size-14 shrink-0 place-items-center rounded-xl border border-sky-400/25 bg-gradient-to-br from-sky-400/15 to-indigo-500/15 text-base font-bold text-sky-200 transition-all group-hover:border-sky-400/45">
-          {initials}
-        </div>
-        <div>
-          <div className="text-base font-semibold text-slate-100">{member.name}</div>
-          <div className="mt-0.5 font-mono text-[11px] font-medium uppercase tracking-[0.14em] text-sky-400/90">
+    <div className="group flex h-full flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-slate-950/65 backdrop-blur-xl transition-all duration-300 hover:-translate-y-1 hover:border-sky-400/35 hover:shadow-[0_24px_56px_-18px_rgba(14,165,233,0.2)]">
+      <div className="relative aspect-[4/5] w-full overflow-hidden bg-slate-900">
+        <img
+          src={member.photo}
+          alt={`${member.name} — ${member.role}`}
+          loading="lazy"
+          className={`h-full w-full object-cover ${member.photoPosition || 'object-top'} transition-transform duration-500 group-hover:scale-[1.03]`}
+        />
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-28 bg-gradient-to-t from-slate-950 via-slate-950/45 to-transparent" />
+      </div>
+      <div className="flex flex-1 flex-col p-6">
+        <div className="text-lg font-semibold tracking-tight text-slate-100">{member.name}</div>
+        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+          <span className="font-mono text-[11px] font-medium uppercase tracking-[0.14em] text-sky-400/90">
             {member.role}
-          </div>
+          </span>
           {member.oab && (
-            <div className="mt-0.5 font-mono text-[11px] text-slate-500">{member.oab}</div>
+            <>
+              <span className="text-slate-600">•</span>
+              <span className="font-mono text-[11px] text-slate-400">{member.oab}</span>
+            </>
           )}
         </div>
+        <p className="mt-3 text-sm leading-relaxed text-slate-400">{member.bio}</p>
       </div>
-      <p className="text-sm leading-relaxed text-slate-400">{member.bio}</p>
     </div>
   );
 }
@@ -613,9 +622,9 @@ export function LandingPage() {
           desc="Uma estrutura coesa e organizada para garantir que a estratégia e o andamento do seu caso fluam com perfeição."
         />
 
-        <motion.div variants={stagger} className="mt-14 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        <motion.div variants={stagger} className="mt-14 grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
           {team.map((m) => (
-            <motion.div key={m.name} variants={itemFade}>
+            <motion.div key={m.name} variants={itemFade} className="h-full">
               <TeamCard member={m} />
             </motion.div>
           ))}
