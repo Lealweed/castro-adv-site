@@ -51,7 +51,7 @@ const QUICK_ROUTES: RouteMeta[] = [
   { to: '/app/produtividade', label: 'Produtividade', section: 'Comando', icon: Activity, keywords: 'semanal checklist relatorio equipe' },
   { to: '/app/notificacoes', label: 'Central de Notificações', section: 'Comando', icon: Bell, keywords: 'alertas sino avisos' },
   { to: '/app/clientes', label: 'Clientes', section: 'Jurídico', icon: UsersRound, keywords: 'contatos cpf cnpj cadastro' },
-  { to: '/app/triagem', label: 'Triagem / Leads', section: 'Jurídico', icon: Inbox, keywords: 'atendimento inicial leads funil' },
+  { to: '/app/triagem', label: 'Triagem / Leads', section: 'Jurídico', icon: Inbox, keywords: 'atendimento inicial leads funil playbooks playbook ia roteiro' },
   { to: '/app/casos', label: 'Casos & Processos', section: 'Jurídico', icon: Scale, keywords: 'processos acoes tribunal cnj' },
   { to: '/app/publicacoes', label: 'PJe / Intimações', section: 'Jurídico', icon: Radar, keywords: 'diario oficial publicacoes pje' },
   { to: '/app/calculadora', label: 'Calculadora CPC', section: 'Jurídico', icon: Calculator, keywords: 'prazos uteis dias feriados cpc' },
